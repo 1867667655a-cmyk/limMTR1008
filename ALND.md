@@ -26,3 +26,7 @@ fw0+7做的群攻有bug,现已修复,更新了engine/combat.py、main.py
         track_id="",
         title="",
 以调用
+
+
+2026/12/1 22:57
+修bug现在2个相同的BGM之间不会互相抢麦，更新了engine\bgm.py
