@@ -13,6 +13,14 @@ from .models import Action, Character, Coin, DamageContext, Skill, StatusEffect
 from .statuses import STATUS_REGISTRY, register_default_statuses
 
 
+class UndoSelectionRequest(Exception):
+    """请求撤回已选定的某个行动，回到该角色重新选技"""
+
+    def __init__(self, target_action: Optional[Action] = None):
+        super().__init__("UndoSelectionRequest")
+        self.target_action = target_action
+
+
 class CombatEngine:
     def __init__(
         self,
@@ -29,6 +37,9 @@ class CombatEngine:
         bgm_dir: Optional[Union[str, Path]] = None,
         allow_ally_target: bool = True,
         allow_ally_clash: bool = True,
+        confirm_selections_handler: Optional[
+            Callable[["CombatEngine", List[Action]], None]
+        ] = None,
     ):
         register_default_statuses()
         self.events = EventBus()
@@ -44,6 +55,7 @@ class CombatEngine:
         self.show_turn_board: bool = show_turn_board
         self.allow_ally_target: bool = allow_ally_target
         self.allow_ally_clash: bool = allow_ally_clash
+        self.confirm_selections_handler = confirm_selections_handler
 
         backend = audio_backend or PygameAudioBackend(bgm_dir=bgm_dir or Path("bgm"))
         self.bgm = BGMManager(self, audio_backend=backend)
@@ -605,7 +617,6 @@ class CombatEngine:
 
         ordered: List[Tuple[Character, int]] = []
         starter = self._tie_turn_starter
-        # 1号（血量%最多，速度1）最先动，2号中间动，3号（血量%最少，速度3，最快）最后动
         for spd in sorted(speed_buckets.keys()):
             bucket = speed_buckets[spd]
             teams_in_bucket: Dict[str, List[Tuple[Character, int]]] = {}
@@ -675,6 +686,54 @@ class CombatEngine:
                     self.configure_interception(act, None, interceptables)
 
         return act
+
+    def _rollback_selections_to(
+        self, target_action: Optional[Action], fallback_order_idx: int
+    ) -> int:
+        """撤回到指定已选行动，归还其后所有手牌技能并解除拦截绑定"""
+        if not self.current_turn_selections:
+            return fallback_order_idx
+
+        if target_action is None:
+            for act in reversed(self.current_turn_selections):
+                if act.extra.get("_is_manual"):
+                    target_action = act
+                    break
+            if target_action is None:
+                target_action = self.current_turn_selections[-1]
+
+        target_pos: Optional[int] = None
+        for idx, act in enumerate(self.current_turn_selections):
+            if act is target_action:
+                target_pos = idx
+                break
+        if target_pos is None:
+            return fallback_order_idx
+
+        rewind_order_idx = int(target_action.extra.get("_order_idx", 0))
+        while len(self.current_turn_selections) > target_pos:
+            act = self.current_turn_selections.pop()
+            i_act = act.extra.pop("intercept_target_action", None)
+            if i_act is not None and i_act.extra.get("intercepted_by") is act:
+                i_act.extra.pop("intercepted_by", None)
+            act.extra.pop("intercepted_by", None)
+            act.extra.pop("unopposed_skip_actions", None)
+
+            if (
+                act.skill is not None
+                and act.consume_from_hand
+                and act.actor.alive
+                and not act.extra.get("_skip_undo_restore")
+            ):
+                if act.skill not in act.actor.available_skills:
+                    orig_idx = act.extra.pop("_hand_orig_idx", None)
+                    if isinstance(orig_idx, int) and 0 <= orig_idx <= len(act.actor.available_skills):
+                        act.actor.available_skills.insert(orig_idx, act.skill)
+                    else:
+                        act.actor.available_skills.append(act.skill)
+
+        self.log(f"[撤回选技] 已撤回 {target_action.actor.name} 的选技，请重新选择！")
+        return rewind_order_idx
 
     # ------------------------------------------------------------------
     # 主流程控制
@@ -771,58 +830,113 @@ class CombatEngine:
             order = self.compute_selection_order()
             self.current_turn_selections = []
 
-            for char, slot_idx in order:
-                if not char.alive:
-                    continue
-                pre_ctx = self.events.emit(
-                    EventType.BEFORE_SELECT_ACTION,
-                    self,
-                    character=char,
-                    slot_idx=slot_idx,
-                    previous_selections=self.current_turn_selections,
-                )
-                if pre_ctx.cancelled:
-                    continue
-
-                if char.ai_selector:
-                    action = char.ai_selector(self, char, slot_idx, list(self.current_turn_selections))
-                elif self.manual_selector:
-                    action = self.manual_selector(self, char, slot_idx, list(self.current_turn_selections))
-                else:
-                    action = self._default_ai_select(char, slot_idx, list(self.current_turn_selections))
-
-                if action.skill is not None:
-                    if action.consume_from_hand and action.skill in char.available_skills:
-                        char.available_skills.remove(action.skill)
-                    action.skill.on_select(self, action)
-
-                self.current_turn_selections.append(action)
-                self.events.emit(
-                    EventType.AFTER_SELECT_ACTION,
-                    self,
-                    action=action,
-                    all_selections=self.current_turn_selections,
-                )
-
-                if action.skill:
-                    tgt_names = ",".join(
-                        f"{t.name}[队友]" if (t.team == char.team and t is not char) else t.name
-                        for t in action.targets
+            order_idx = 0
+            while True:
+                while order_idx < len(order):
+                    char, slot_idx = order[order_idx]
+                    if not char.alive:
+                        order_idx += 1
+                        continue
+                    pre_ctx = self.events.emit(
+                        EventType.BEFORE_SELECT_ACTION,
+                        self,
+                        character=char,
+                        slot_idx=slot_idx,
+                        previous_selections=self.current_turn_selections,
                     )
-                    if action.extra.get("intercept_target_action") is not None:
-                        i_act = action.extra["intercept_target_action"]
-                        i_sk = i_act.skill.name if i_act.skill else "?"
-                        mode_tag = f" [拦截拼点 -> {i_act.actor.name}({i_sk})]"
-                    elif action.extra.get("unopposed_skip_actions"):
-                        mode_tag = " [单方面攻击(不换目标)]"
+                    if pre_ctx.cancelled:
+                        order_idx += 1
+                        continue
+
+                    try:
+                        if char.ai_selector:
+                            action = char.ai_selector(
+                                self, char, slot_idx, list(self.current_turn_selections)
+                            )
+                        elif self.manual_selector:
+                            action = self.manual_selector(
+                                self, char, slot_idx, list(self.current_turn_selections)
+                            )
+                        else:
+                            action = self._default_ai_select(
+                                char, slot_idx, list(self.current_turn_selections)
+                            )
+                    except UndoSelectionRequest as undo_req:
+                        order_idx = self._rollback_selections_to(
+                            undo_req.target_action, order_idx
+                        )
+                        continue
+
+                    action.extra["_order_idx"] = order_idx
+                    action.extra["_slot_idx"] = slot_idx
+
+                    if action.skill is not None:
+                        if action.consume_from_hand and action.skill in char.available_skills:
+                            orig_idx = char.available_skills.index(action.skill)
+                            action.extra["_hand_orig_idx"] = orig_idx
+                            char.available_skills.remove(action.skill)
+                        try:
+                            action.skill.on_select(self, action)
+                        except UndoSelectionRequest as undo_req:
+                            if (
+                                action.skill is not None
+                                and action.consume_from_hand
+                                and not action.extra.get("_skip_undo_restore")
+                                and action.skill not in char.available_skills
+                            ):
+                                orig_idx = action.extra.pop("_hand_orig_idx", None)
+                                if isinstance(orig_idx, int) and 0 <= orig_idx <= len(char.available_skills):
+                                    char.available_skills.insert(orig_idx, action.skill)
+                                else:
+                                    char.available_skills.append(action.skill)
+                            order_idx = self._rollback_selections_to(
+                                undo_req.target_action, order_idx
+                            )
+                            continue
+
+                    self.current_turn_selections.append(action)
+                    self.events.emit(
+                        EventType.AFTER_SELECT_ACTION,
+                        self,
+                        action=action,
+                        all_selections=self.current_turn_selections,
+                    )
+
+                    if action.skill:
+                        tgt_names = ",".join(
+                            f"{t.name}[队友]" if (t.team == char.team and t is not char) else t.name
+                            for t in action.targets
+                        )
+                        if action.extra.get("intercept_target_action") is not None:
+                            i_act = action.extra["intercept_target_action"]
+                            i_sk = i_act.skill.name if i_act.skill else "?"
+                            mode_tag = f" [拦截拼点 -> {i_act.actor.name}({i_sk})]"
+                        elif action.extra.get("unopposed_skip_actions"):
+                            mode_tag = " [单方面攻击(不换目标)]"
+                        else:
+                            mode_tag = ""
+                        self.log(
+                            f"[选技] {char.name}(速度:{self.get_speed(char)}) 选择 "
+                            f"[{action.skill.name}({action.skill.format_formula()})] -> {tgt_names}{mode_tag}"
+                        )
                     else:
-                        mode_tag = ""
-                    self.log(
-                        f"[选技] {char.name}(速度:{self.get_speed(char)}) 选择 "
-                        f"[{action.skill.name}({action.skill.format_formula()})] -> {tgt_names}{mode_tag}"
-                    )
-                else:
-                    self.log(f"[选技] {char.name}(速度:{self.get_speed(char)}) 无可用技能（本回合只能挨打）")
+                        self.log(f"[选技] {char.name}(速度:{self.get_speed(char)}) 无可用技能（本回合只能挨打）")
+
+                    order_idx += 1
+
+                if (
+                    self.confirm_selections_handler is not None
+                    and any(a.extra.get("_is_manual") for a in self.current_turn_selections)
+                    and not self.check_victory()
+                ):
+                    try:
+                        self.confirm_selections_handler(self, list(self.current_turn_selections))
+                    except UndoSelectionRequest as undo_req:
+                        order_idx = self._rollback_selections_to(
+                            undo_req.target_action, order_idx
+                        )
+                        continue
+                break
 
             teams = self.get_teams_alive()
             if len(teams) >= 2:
