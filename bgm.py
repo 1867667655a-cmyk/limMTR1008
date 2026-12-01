@@ -21,13 +21,22 @@ class AudioBackend:
     def stop(self, track: Optional["BGMTrack"] = None) -> None:
         pass
 
-    def get_track_identity(self, track: "BGMTrack") -> Optional[str]:
+    def get_song_key(self, track: "BGMTrack") -> Optional[Tuple[str, str]]:
         return None
+
+    def can_continue_seamlessly(
+        self, old_track: "BGMTrack", new_track: "BGMTrack"
+    ) -> bool:
+        return False
 
 
 class NullAudioBackend(AudioBackend):
     """纯文字空后端"""
-    pass
+
+    def can_continue_seamlessly(
+        self, old_track: "BGMTrack", new_track: "BGMTrack"
+    ) -> bool:
+        return old_track.loop == new_track.loop
 
 
 class PygameAudioBackend(AudioBackend):
@@ -44,6 +53,7 @@ class PygameAudioBackend(AudioBackend):
         self.enabled = False
         self._pygame = None
         self._warned_missing_pygame = False
+        self._current_audio_path: Optional[Path] = None
 
         try:
             os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -73,22 +83,40 @@ class PygameAudioBackend(AudioBackend):
                 return c
         return None
 
-    def get_track_identity(self, track: "BGMTrack") -> Optional[str]:
-        audio_path = self._resolve_audio_file(track)
-        if audio_path is not None:
-            try:
-                resolved = str(audio_path.resolve())
-            except Exception:
-                resolved = str(audio_path)
-            return os.path.normcase(resolved)
+    def get_song_key(self, track: "BGMTrack") -> Optional[Tuple[str, str]]:
+        p = self._resolve_audio_file(track)
+        if p is not None:
+            return ("file", os.path.normcase(str(p.resolve())))
         return None
+
+    def can_continue_seamlessly(
+        self, old_track: "BGMTrack", new_track: "BGMTrack"
+    ) -> bool:
+        if not self.enabled or self._pygame is None or self._current_audio_path is None:
+            return False
+        if old_track.loop != new_track.loop:
+            return False
+        p1 = self._resolve_audio_file(old_track)
+        p2 = self._resolve_audio_file(new_track)
+        if p1 is None or p2 is None:
+            return False
+        try:
+            r1 = p1.resolve()
+            r2 = p2.resolve()
+            if r1 != r2 or r1 != self._current_audio_path:
+                return False
+            return bool(self._pygame.mixer.music.get_busy())
+        except Exception:
+            return False
 
     def play(self, track: "BGMTrack", start_sec: float, loop: bool = True) -> None:
         audio_path = self._resolve_audio_file(track)
         if audio_path is None:
+            self._current_audio_path = None
             return
 
         if not self.enabled or self._pygame is None:
+            self._current_audio_path = None
             if not self._warned_missing_pygame:
                 self._warned_missing_pygame = True
                 print("[提示] 检测到 BGM 音频文件，如需实际出声请先安装: pip install pygame")
@@ -116,10 +144,13 @@ class PygameAudioBackend(AudioBackend):
             except Exception:
                 # 部分格式/版本不支持从指定秒数起播时，退回从头循环保证稳定出声
                 music.play(loops=loops)
+            self._current_audio_path = audio_path.resolve()
         except Exception as e:
+            self._current_audio_path = None
             print(f"  [音频播放失败] {audio_path.name}: {e}")
 
     def stop(self, track: Optional["BGMTrack"] = None) -> None:
+        self._current_audio_path = None
         if not self.enabled or self._pygame is None:
             return
         try:
@@ -240,6 +271,7 @@ class BGMManager:
         self.current_track: Optional[BGMTrack] = None
         self._play_started_at: Optional[float] = None
         self._next_order: int = 1
+        self._song_progress: Dict[Tuple[str, str], float] = {}
 
     def register_track(self, track: BGMTrack, owner: Optional["Character"] = None) -> None:
         if owner is not None:
@@ -248,26 +280,39 @@ class BGMManager:
         self._next_order += 1
         self.tracks.append(track)
 
-    def _same_music(self, a: BGMTrack, b: BGMTrack) -> bool:
-        """判断两个音轨是否指向同一首音乐（防止同曲互抢麦）"""
-        if a is b:
+    def _get_song_key(self, track: BGMTrack) -> Tuple[str, str]:
+        backend_key = self.audio_backend.get_song_key(track)
+        if backend_key is not None:
+            return backend_key
+        if track.file_path:
+            name = Path(track.file_path).name.strip().lower()
+            if name:
+                return ("filename", name)
+        if track.title:
+            return ("title", track.title.strip().lower())
+        return ("id", track.track_id.strip().lower())
+
+    def _is_same_song(self, t1: BGMTrack, t2: BGMTrack) -> bool:
+        if t1 is t2:
             return True
-
-        id_a = self.audio_backend.get_track_identity(a)
-        id_b = self.audio_backend.get_track_identity(b)
-        if id_a is not None or id_b is not None:
-            return id_a is not None and id_b is not None and id_a == id_b
-
-        if a.file_path and b.file_path:
-            if os.path.normcase(str(Path(a.file_path))) == os.path.normcase(str(Path(b.file_path))):
-                return True
-            if os.path.basename(a.file_path) != os.path.basename(b.file_path):
-                return False
-
-        if a.title and b.title:
-            return a.title.strip().casefold() == b.title.strip().casefold()
-
-        return a.track_id == b.track_id
+        k1 = self.audio_backend.get_song_key(t1)
+        k2 = self.audio_backend.get_song_key(t2)
+        if k1 is not None and k2 is not None:
+            return k1 == k2
+        if t1.file_path and t2.file_path:
+            p1 = Path(t1.file_path)
+            p2 = Path(t2.file_path)
+            return str(p1).strip().lower() == str(p2).strip().lower() or (
+                p1.name.strip().lower() == p2.name.strip().lower()
+                and (
+                    not t1.title
+                    or not t2.title
+                    or t1.title.strip().lower() == t2.title.strip().lower()
+                )
+            )
+        if t1.title and t2.title:
+            return t1.title.strip().lower() == t2.title.strip().lower()
+        return bool(t1.track_id and t2.track_id and t1.track_id == t2.track_id)
 
     def _sync_current_progress(self) -> float:
         if self.current_track is None or self._play_started_at is None:
@@ -283,9 +328,7 @@ class BGMManager:
         ):
             new_prog = new_prog % self.current_track.duration_sec
         self.current_track.progress_sec = new_prog
-        for tr in self.tracks:
-            if tr is not self.current_track and self._same_music(tr, self.current_track):
-                tr.progress_sec = new_prog
+        self._song_progress[self._get_song_key(self.current_track)] = new_prog
         return new_prog
 
     def stop_all(self) -> None:
@@ -341,42 +384,36 @@ class BGMManager:
         if winner is self.current_track:
             return self.current_track
 
-        # 当前曲目依然满足条件且与胜出曲目是同一首歌时，不互抢麦，保持当前播放不打断
+        # 若当前曲目仍然符合条件，且最高优先级也是同一首歌，则禁止同首歌互相抢麦/重播
         if (
             self.current_track is not None
             and self.current_track in eligible_tracks
-            and self._same_music(winner, self.current_track)
+            and self._is_same_song(self.current_track, winner)
         ):
             return self.current_track
 
         old_track = self.current_track
+        same_song_handoff = False
         if old_track is not None:
             prog = self._sync_current_progress()
-            # 原持有者退场但同曲有其他持有者接棒时，无缝接续而不重启音频
-            if self._same_music(winner, old_track) and winner.loop == old_track.loop:
+            if self._is_same_song(old_track, winner):
                 winner.progress_sec = prog
-                if winner.duration_sec is None and old_track.duration_sec is not None:
-                    winner.duration_sec = old_track.duration_sec
-                self.current_track = winner
-                self._play_started_at = time.monotonic()
-                winner.play_count += 1
-                owner_new = winner.owner.name if winner.owner else "场地"
-                self.engine.log(f"  [BGM接续] 《{winner.title}》({owner_new})")
-                self.engine.events.emit(
-                    EventType.BGM_CHANGED,
-                    self.engine,
-                    old_track=old_track,
-                    new_track=winner,
-                    reason=reason,
-                    seamless=True,
+                same_song_handoff = self.audio_backend.can_continue_seamlessly(
+                    old_track, winner
                 )
-                return winner
-            self.audio_backend.stop(old_track)
+            if not same_song_handoff:
+                self.audio_backend.stop(old_track)
+
+        if not same_song_handoff and winner.play_count == 0 and winner.progress_sec == 0.0:
+            skey = self._get_song_key(winner)
+            if skey in self._song_progress:
+                winner.progress_sec = self._song_progress[skey]
 
         self.current_track = winner
         self._play_started_at = time.monotonic()
         winner.play_count += 1
-        self.audio_backend.play(winner, start_sec=winner.progress_sec, loop=winner.loop)
+        if not same_song_handoff:
+            self.audio_backend.play(winner, start_sec=winner.progress_sec, loop=winner.loop)
 
         owner_new = winner.owner.name if winner.owner else "场地"
         self.engine.log(f"  [当前BGM] 《{winner.title}》({owner_new})")
