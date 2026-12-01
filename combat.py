@@ -526,13 +526,6 @@ class CombatEngine:
         return f"{(max(0, char.hp) * 100) / char.max_hp:.1f}%"
 
     def compute_speed_map(self) -> Dict[int, int]:
-        """
-        为场上所有存活角色计算速度编号：
-        百分比血量最多者 -> 速度 1（最慢，最先动）
-        百分比血量中间者 -> 速度 2（中间动）
-        百分比血量最少者 -> 速度 3（最快，最后动）
-        同百分比血量共享同一速度编号。
-        """
         living = self.get_living_characters()
         distinct_ratios = sorted(
             {self.get_hp_ratio(c) for c in living},
@@ -848,13 +841,14 @@ class CombatEngine:
                         order_idx += 1
                         continue
 
+                    selector = self.manual_selector
                     try:
                         if char.ai_selector:
                             action = char.ai_selector(
                                 self, char, slot_idx, list(self.current_turn_selections)
                             )
-                        elif self.manual_selector:
-                            action = self.manual_selector(
+                        elif selector:
+                            action = selector(
                                 self, char, slot_idx, list(self.current_turn_selections)
                             )
                         else:
@@ -1047,7 +1041,6 @@ class CombatEngine:
                 or id(a1) in a2.extra.get("unopposed_skip_actions", ())
             )
 
-        # 0) 优先处理高速单位明确选择的【拦截拼点】（从最快到最慢匹配）
         for i in reversed(range(len(actions))):
             if i in used or not _can_clash(actions[i]):
                 continue
@@ -1076,7 +1069,6 @@ class CombatEngine:
                 )
             clashes.append((a1, s_act))
 
-        # 1) 匹配所有【双方互指】的拼点（优先 clash_aoe，并跳过主动选择单方面攻击的组合）
         indices = sorted(
             range(len(actions)),
             key=lambda idx: 0 if (actions[idx].skill and actions[idx].skill.clash_aoe) else 1,
@@ -1101,7 +1093,6 @@ class CombatEngine:
                     clashes.append((a1, a2))
                     break
 
-        # 2) 仍未配对的【拼点群攻】，才单向拉住未配对的目标进入拼点
         for i, a1 in enumerate(actions):
             if i in used or not _can_clash(a1) or not a1.skill.clash_aoe:
                 continue
@@ -1120,7 +1111,6 @@ class CombatEngine:
                     clashes.append((a1, a2))
                     break
 
-        # 3) 剩余全部进入单方面行动
         for i, act in enumerate(actions):
             if i not in used and not act.cancelled and act.skill is not None:
                 unopposed.append(act)
