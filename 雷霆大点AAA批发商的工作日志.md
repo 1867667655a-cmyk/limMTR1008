@@ -9,3 +9,4 @@ v2改了main，models，combot：打队友
 加了gui.py 改了main and combot
 改了gui新加了立绘方法：        custom_state={
                   "portrait": "sukuna.png",}
+改了bgm.py、combat.py、__init__.py、gui.py 空格键暂停 选错技能后右键快捷撤回 选完技能之后按空格开始拼点
