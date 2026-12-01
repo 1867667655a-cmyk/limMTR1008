@@ -1693,10 +1693,11 @@ class GameWindow:
                 sys.stdout = orig_stdout
                 builtins.input = orig_input
                 self._worker_ident = None
-                try:
-                    engine.bgm.stop_all()
-                except Exception:
-                    pass
+                if self._abort_flag:
+                    try:
+                        engine.bgm.stop_all()
+                    except Exception:
+                        pass
 
         self.battle_thread = threading.Thread(target=_worker, daemon=True)
         self.battle_thread.start()
