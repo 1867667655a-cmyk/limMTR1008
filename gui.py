@@ -314,6 +314,7 @@ class GameWindow:
 
         self._coin_labels: List[tk.Label] = []
         self._active_dialog: Optional[tk.Toplevel] = None
+        self._inspect_dialog: Optional[tk.Toplevel] = None
         self.mode_buttons: Dict[str, tk.Button] = {}
 
         self._init_styles()
@@ -553,12 +554,16 @@ class GameWindow:
             canvas.bind_all("<Button-5>", _on_wheel)
 
         def _leave(_: tk.Event) -> None:
-            canvas.unbind_all("<MouseWheel>")
-            canvas.unbind_all("<Button-4>")
-            canvas.unbind_all("<Button-5>")
+            try:
+                canvas.unbind_all("<MouseWheel>")
+                canvas.unbind_all("<Button-4>")
+                canvas.unbind_all("<Button-5>")
+            except Exception:
+                pass
 
         canvas.bind("<Enter>", _enter)
         canvas.bind("<Leave>", _leave)
+        canvas.bind("<Destroy>", _leave)
 
     # ---- 页面 1：战前阵容配置 ----
     def build_setup_page(self) -> None:
@@ -1081,7 +1086,7 @@ class GameWindow:
                 self._refresh_rosters()
 
             self._bind_recursive(card, "<Button-1>", _on_left)
-            self._bind_right_click(card, lambda t=team, i=idx: self._remove_char_at(t, i))
+            self._bind_right_click(card, lambda t=team, i: int = idx: self._remove_char_at(t, i))
 
     def _add_char(self, team: str) -> None:
         if self._selected_lib_idx is None or not (0 <= self._selected_lib_idx < len(self.available_files)):
@@ -1283,7 +1288,7 @@ class GameWindow:
         field_frame.rowconfigure(0, weight=1)
 
         self.p1_inner = self._create_scrollable_panel(
-            field_frame, "P1 队伍（右键已选角色可撤回）", ACCENT_BLUE
+            field_frame, "P1 队伍（右键角色查看详情/撤回）", ACCENT_BLUE
         )
         self.p1_inner.outer_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
@@ -1319,7 +1324,9 @@ class GameWindow:
         )
         self.reveal_btn.pack(fill=tk.X)
 
-        self.p2_inner = self._create_scrollable_panel(field_frame, "P2 队伍", ACCENT_RED)
+        self.p2_inner = self._create_scrollable_panel(
+            field_frame, "P2 队伍（右键角色查看详情）", ACCENT_RED
+        )
         self.p2_inner.outer_frame.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
 
         self.dock_frame = tk.Frame(paned, bg=BG_PANEL, bd=1, relief=tk.SOLID, padx=14, pady=10)
@@ -1879,7 +1886,7 @@ class GameWindow:
                 container, bg=bg, bd=1, relief=tk.SOLID,
                 highlightbackground=ACCENT_GOLD if can_undo_this else BORDER_COLOR,
                 highlightthickness=1, padx=10, pady=8,
-                cursor="hand2" if can_undo_this else "",
+                cursor="hand2",
             )
             card.pack(fill=tk.X, pady=4, padx=2)
 
@@ -2008,7 +2015,7 @@ class GameWindow:
                     tgt_txt = ",".join(t.name for t in act.targets) or "-"
                     i_act = act.extra.get("intercept_target_action")
                     mode_tag = f" [拦截 {i_act.actor.name}]" if i_act is not None else ""
-                    undo_hint = "  [右键撤回]" if (act.extra.get("_is_manual") and can_undo_this) else ""
+                    undo_hint = "  [右键菜单/撤回]" if (act.extra.get("_is_manual") and can_undo_this) else ""
                     tk.Label(
                         sel_box,
                         text=f"已选: {sk_txt} → {tgt_txt}{mode_tag}{undo_hint}",
@@ -2019,10 +2026,11 @@ class GameWindow:
                         anchor="w",
                     ).pack(fill=tk.X, pady=1)
 
-            if can_undo_this:
-                self._bind_right_click(
-                    card, lambda a=manual_acts[-1]: self._request_undo_action(a)
-                )
+            undo_act = manual_acts[-1] if can_undo_this else None
+            self._bind_right_click(
+                card,
+                lambda ch=c, ua=undo_act: self._open_character_inspect_menu(ch, ua),
+            )
 
     # ---- 投掷舞台与暂停控制 ----
     def _render_roll_begin(self, data: Dict[str, Any]) -> None:
@@ -2156,7 +2164,11 @@ class GameWindow:
             self.pause_btn.config(text="暂停 [Space]", state=tk.NORMAL, bg=BG_INPUT, fg=FG_TEXT)
 
     def _on_space_key(self, event: tk.Event) -> Optional[str]:
-        if self._active_dialog is not None or isinstance(event.widget, tk.Entry):
+        if (
+            self._active_dialog is not None
+            or self._inspect_dialog is not None
+            or isinstance(event.widget, tk.Entry)
+        ):
             return None
         if not self.engine or self._battle_finished:
             return None
@@ -2172,7 +2184,11 @@ class GameWindow:
         return "break"
 
     def _on_return_key(self, event: tk.Event) -> Optional[str]:
-        if self._active_dialog is not None or isinstance(event.widget, tk.Entry):
+        if (
+            self._active_dialog is not None
+            or self._inspect_dialog is not None
+            or isinstance(event.widget, tk.Entry)
+        ):
             return None
         if not self.engine or self._battle_finished:
             return None
@@ -2185,7 +2201,11 @@ class GameWindow:
         return None
 
     def _on_a_key(self, event: tk.Event) -> None:
-        if self._active_dialog is not None or isinstance(event.widget, tk.Entry):
+        if (
+            self._active_dialog is not None
+            or self._inspect_dialog is not None
+            or isinstance(event.widget, tk.Entry)
+        ):
             return
         if self.engine and not self._battle_finished:
             self._on_toggle_auto()
@@ -2641,6 +2661,392 @@ class GameWindow:
         self._clash_start_event.set()
         self.root.focus_set()
 
+    # ---- 角色技能/被动介绍弹窗 ----
+    def _close_inspect_dialog(self) -> None:
+        if self._inspect_dialog is not None:
+            try:
+                self._inspect_dialog.destroy()
+            except Exception:
+                pass
+            self._inspect_dialog = None
+
+    def _center_toplevel(self, dlg: tk.Toplevel) -> None:
+        dlg.update_idletasks()
+        rw = max(self.root.winfo_width(), 600)
+        rh = max(self.root.winfo_height(), 450)
+        dw = dlg.winfo_reqwidth() if dlg.winfo_width() <= 1 else dlg.winfo_width()
+        dh = dlg.winfo_reqheight() if dlg.winfo_height() <= 1 else dlg.winfo_height()
+        x = self.root.winfo_x() + (rw - dw) // 2
+        y = self.root.winfo_y() + (rh - dh) // 2
+        dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    @staticmethod
+    def _format_skill_target_type(skill: Skill) -> str:
+        if skill.clash_aoe and skill.indiscriminate:
+            return "无差别拼点群攻（敌人+队友）"
+        if skill.clash_aoe:
+            return "拼点群攻（全体敌人）"
+        if skill.indiscriminate or skill.target_type == "all_others":
+            return "无差别群攻（除自身外全体）"
+        mapping = {
+            "single_enemy": "单体目标",
+            "all_enemies": "全体敌方",
+            "self": "自身",
+            "single_ally": "单体友方",
+            "other_ally": "其他友方",
+            "single_any": "任意单体",
+            "all_allies": "全体友方",
+            "all_other_allies": "其他友方全体",
+            "aoe": "范围群攻",
+        }
+        return mapping.get(skill.target_type, skill.target_type)
+
+    @staticmethod
+    def _get_skill_desc(skill: Skill) -> str:
+        if hasattr(skill, "get_description"):
+            return skill.get_description()
+        desc = (getattr(skill, "description", "") or "").strip()
+        if desc:
+            return desc
+        extra_desc = (skill.extra_data.get("description") or "").strip() if getattr(skill, "extra_data", None) else ""
+        if extra_desc:
+            return extra_desc
+        doc = inspect.getdoc(type(skill)) if type(skill) is not Skill else None
+        return doc.strip() if doc else "暂无技能介绍。"
+
+    @staticmethod
+    def _get_passive_desc(passive: Any) -> str:
+        if hasattr(passive, "get_description"):
+            return passive.get_description()
+        desc = (getattr(passive, "description", "") or "").strip()
+        if desc:
+            return desc
+        doc = inspect.getdoc(type(passive))
+        return doc.strip() if doc else "暂无被动介绍。"
+
+    @staticmethod
+    def _get_char_skill_catalog(char: Character) -> List[Dict[str, Any]]:
+        if hasattr(char, "get_skill_catalog"):
+            return char.get_skill_catalog()
+        entries: List[Dict[str, Any]] = []
+        for proto, cnt in list(getattr(char, "skill_template", [])):
+            entries.append(
+                {"skill": proto, "source": "template", "template_count": cnt, "hand_count": 0}
+            )
+        return entries
+
+    def _open_character_inspect_menu(
+        self, char: Character, undo_action: Optional[Action] = None
+    ) -> None:
+        self._close_inspect_dialog()
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"角色详情 - {char.name}")
+        dlg.configure(bg=BG_PANEL)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        self._inspect_dialog = dlg
+
+        dlg.bind("<Escape>", lambda _e: self._close_inspect_dialog())
+        dlg.protocol("WM_DELETE_WINDOW", self._close_inspect_dialog)
+
+        self._render_inspect_choice_view(dlg, char, undo_action)
+
+    def _render_inspect_choice_view(
+        self, dlg: tk.Toplevel, char: Character, undo_action: Optional[Action]
+    ) -> None:
+        for w in dlg.winfo_children():
+            w.destroy()
+
+        dlg.resizable(False, False)
+        dlg.minsize(340, 200)
+        dlg.geometry("")
+
+        team_fg = ACCENT_BLUE if char.team == "P1" else ACCENT_RED
+        catalog = self._get_char_skill_catalog(char)
+        passives = list(getattr(char, "passives", []))
+
+        hdr = tk.Frame(dlg, bg=BG_CARD, padx=16, pady=12)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text=f"[{char.team}] {char.name}" + (" [阵亡]" if not char.alive else ""),
+            bg=BG_CARD, fg=team_fg, font=(FONT_NAME, 12, "bold"), anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text=f"HP: {char.hp}/{char.max_hp}  |  余牌: {len(char.available_skills)}",
+            bg=BG_CARD, fg=FG_MUTED, font=(FONT_NAME, 9), anchor="w",
+        ).pack(fill=tk.X, pady=(3, 0))
+
+        body = tk.Frame(dlg, bg=BG_PANEL, padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="请选择要查看的内容：", bg=BG_PANEL, fg=ACCENT_GOLD,
+            font=(FONT_NAME, 10, "bold"), anchor="w",
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        tk.Button(
+            body,
+            text=f"⚔ 查看技能介绍 ({len(catalog)} 个技能)",
+            command=lambda: self._render_inspect_detail_view(dlg, char, "skills", undo_action),
+            bg=BG_CARD_ALT, fg=FG_TEXT,
+            activebackground=ACCENT_GOLD, activeforeground="#111",
+            relief=tk.FLAT, padx=16, pady=10, font=(FONT_NAME, 10, "bold"),
+            anchor="w", cursor="hand2",
+        ).pack(fill=tk.X, pady=4)
+
+        tk.Button(
+            body,
+            text=f"✦ 查看被动介绍 ({len(passives)} 个被动)",
+            command=lambda: self._render_inspect_detail_view(dlg, char, "passives", undo_action),
+            bg=BG_CARD_ALT, fg=FG_TEXT,
+            activebackground=ACCENT_GOLD, activeforeground="#111",
+            relief=tk.FLAT, padx=16, pady=10, font=(FONT_NAME, 10, "bold"),
+            anchor="w", cursor="hand2",
+        ).pack(fill=tk.X, pady=4)
+
+        if undo_action is not None and self._can_undo_now:
+            def _do_undo() -> None:
+                self._close_inspect_dialog()
+                self._request_undo_action(undo_action)
+
+            tk.Button(
+                body,
+                text="↶ 撤回该角色本回合已选技能",
+                command=_do_undo,
+                bg="#2C2618", fg=ACCENT_GOLD,
+                activebackground=ACCENT_GOLD, activeforeground="#111",
+                relief=tk.FLAT, padx=16, pady=9, font=(FONT_NAME, 10, "bold"),
+                anchor="w", cursor="hand2",
+            ).pack(fill=tk.X, pady=(8, 4))
+
+        tk.Button(
+            body,
+            text="关闭 [Esc]",
+            command=self._close_inspect_dialog,
+            bg=BG_INPUT, fg=FG_MUTED, relief=tk.FLAT,
+            padx=14, pady=6, font=(FONT_NAME, 9), cursor="hand2",
+        ).pack(fill=tk.X, pady=(10, 0))
+
+        self._center_toplevel(dlg)
+        dlg.focus_set()
+
+    def _render_inspect_detail_view(
+        self,
+        dlg: tk.Toplevel,
+        char: Character,
+        tab: str,
+        undo_action: Optional[Action],
+    ) -> None:
+        for w in dlg.winfo_children():
+            w.destroy()
+
+        dlg.resizable(True, True)
+        dlg.minsize(560, 420)
+        dlg.geometry("680x560")
+
+        team_fg = ACCENT_BLUE if char.team == "P1" else ACCENT_RED
+        top = tk.Frame(dlg, bg=BG_CARD, padx=14, pady=10)
+        top.pack(fill=tk.X)
+
+        tk.Label(
+            top, text=f"[{char.team}] {char.name}", bg=BG_CARD, fg=team_fg,
+            font=(FONT_NAME, 12, "bold"),
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            top, text="关闭", command=self._close_inspect_dialog,
+            bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=10, pady=4,
+            font=(FONT_NAME, 9), cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        tk.Button(
+            top, text="← 返回选择",
+            command=lambda: self._render_inspect_choice_view(dlg, char, undo_action),
+            bg=BG_INPUT, fg=FG_MUTED, relief=tk.FLAT, padx=10, pady=4,
+            font=(FONT_NAME, 9), cursor="hand2",
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        tk.Button(
+            top, text="✦ 被动介绍",
+            command=lambda: self._render_inspect_detail_view(dlg, char, "passives", undo_action),
+            bg=ACCENT_GOLD if tab == "passives" else BG_INPUT,
+            fg="#111" if tab == "passives" else FG_TEXT,
+            relief=tk.FLAT, padx=12, pady=4, font=(FONT_NAME, 9, "bold"), cursor="hand2",
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        tk.Button(
+            top, text="⚔ 技能介绍",
+            command=lambda: self._render_inspect_detail_view(dlg, char, "skills", undo_action),
+            bg=ACCENT_GOLD if tab == "skills" else BG_INPUT,
+            fg="#111" if tab == "skills" else FG_TEXT,
+            relief=tk.FLAT, padx=12, pady=4, font=(FONT_NAME, 9, "bold"), cursor="hand2",
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        wrap = tk.Frame(dlg, bg=BG_PANEL, padx=10, pady=10)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(wrap, bg=BG_PANEL, highlightthickness=0)
+        scroll = tk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
+        inner = tk.Frame(canvas, bg=BG_PANEL)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def _on_wheel(event: tk.Event) -> None:
+            if not canvas.winfo_exists():
+                return
+            delta = getattr(event, "delta", 0)
+            if delta:
+                canvas.yview_scroll(
+                    int(-1 * (delta / 120)) if abs(delta) >= 120 else (-1 if delta > 0 else 1),
+                    "units",
+                )
+            elif getattr(event, "num", None) == 4:
+                canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                canvas.yview_scroll(1, "units")
+
+        def _enter(_e: tk.Event) -> None:
+            canvas.bind_all("<MouseWheel>", _on_wheel)
+            canvas.bind_all("<Button-4>", _on_wheel)
+            canvas.bind_all("<Button-5>", _on_wheel)
+
+        def _cleanup(_e: tk.Event) -> None:
+            try:
+                canvas.unbind_all("<MouseWheel>")
+                canvas.unbind_all("<Button-4>")
+                canvas.unbind_all("<Button-5>")
+            except Exception:
+                pass
+
+        canvas.bind("<Enter>", _enter)
+        canvas.bind("<Leave>", _cleanup)
+        canvas.bind("<Destroy>", _cleanup)
+
+        if tab == "skills":
+            catalog = self._get_char_skill_catalog(char)
+            if not catalog:
+                tk.Label(
+                    inner, text="该角色暂无技能信息。", bg=BG_PANEL, fg=FG_MUTED,
+                    font=(FONT_NAME, 10), pady=30,
+                ).pack(fill=tk.X)
+            for item in catalog:
+                sk: Skill = item["skill"]
+                src = item["source"]
+                tpl_cnt = item["template_count"]
+                hand_cnt = item["hand_count"]
+
+                if src == "template":
+                    src_txt = f"牌库 ×{tpl_cnt} · 当前余牌: {hand_cnt}"
+                    src_fg = ACCENT_BLUE
+                elif src == "hand":
+                    src_txt = f"当前手牌 · 余牌: {hand_cnt}"
+                    src_fg = ACCENT_GOLD
+                else:
+                    src_txt = "特殊 / 衍生技能"
+                    src_fg = ACCENT_PURPLE
+
+                card = tk.Frame(
+                    inner, bg=BG_CARD, bd=1, relief=tk.SOLID,
+                    highlightbackground=BORDER_COLOR, highlightthickness=1,
+                    padx=12, pady=10,
+                )
+                card.pack(fill=tk.X, padx=4, pady=5)
+
+                row1 = tk.Frame(card, bg=BG_CARD)
+                row1.pack(fill=tk.X)
+                tk.Label(
+                    row1, text=f"{sk.name}  [阶: {sk.tier}]",
+                    bg=BG_CARD, fg=ACCENT_GOLD, font=(FONT_NAME, 11, "bold"),
+                ).pack(side=tk.LEFT)
+                tk.Label(
+                    row1, text=src_txt, bg="#171923", fg=src_fg,
+                    padx=7, pady=2, font=(FONT_NAME, 8, "bold"),
+                ).pack(side=tk.RIGHT)
+
+                clash_txt = "可拼点" if sk.clashable else "不可拼点"
+                unb_txt = (
+                    " | 全不可摧毁"
+                    if sk.unbreakable
+                    else (" | 含不可摧毁红币" if sk.has_unbreakable() else "")
+                )
+                meta_txt = (
+                    f"公式: {sk.format_formula()}   |   目标: {self._format_skill_target_type(sk)}"
+                    f"   |   {clash_txt}{unb_txt}"
+                )
+                tk.Label(
+                    card, text=meta_txt, bg=BG_CARD, fg=ACCENT_GREEN,
+                    font=(FONT_NAME, 9, "bold"), anchor="w", wraplength=540, justify=tk.LEFT,
+                ).pack(fill=tk.X, pady=(4, 2))
+
+                if sk.coins:
+                    coin_parts = []
+                    for c_idx, coin in enumerate(sk.coins, start=1):
+                        val_s = f"{coin.value:+d}"
+                        prob_s = f"{int(round(coin.probability * 100))}%"
+                        red_s = ", 红币" if (coin.unbreakable or sk.unbreakable) else ""
+                        coin_parts.append(f"币{c_idx}: {val_s} ({prob_s}{red_s})")
+                    tk.Label(
+                        card, text="硬币明细: " + "  |  ".join(coin_parts),
+                        bg=BG_CARD, fg=FG_MUTED, font=(FONT_NAME, 8),
+                        anchor="w", wraplength=540, justify=tk.LEFT,
+                    ).pack(fill=tk.X, pady=(0, 4))
+
+                tk.Label(
+                    card, text=self._get_skill_desc(sk),
+                    bg=BG_CARD_ALT, fg=FG_TEXT, padx=10, pady=8,
+                    font=(FONT_NAME, 9), anchor="w", wraplength=540, justify=tk.LEFT,
+                ).pack(fill=tk.X, pady=(2, 0))
+        else:
+            passives = list(getattr(char, "passives", []))
+            if not passives:
+                tk.Label(
+                    inner, text="该角色暂无被动效果。", bg=BG_PANEL, fg=FG_MUTED,
+                    font=(FONT_NAME, 10), pady=30,
+                ).pack(fill=tk.X)
+            for p in passives:
+                is_trig = False
+                if self.engine is not None and hasattr(p, "is_triggered"):
+                    try:
+                        is_trig = bool(p.is_triggered(self.engine, char))
+                    except Exception:
+                        is_trig = False
+
+                card = tk.Frame(
+                    inner, bg=BG_CARD, bd=1, relief=tk.SOLID,
+                    highlightbackground=ACCENT_GREEN if is_trig else BORDER_COLOR,
+                    highlightthickness=1, padx=12, pady=10,
+                )
+                card.pack(fill=tk.X, padx=4, pady=5)
+
+                row1 = tk.Frame(card, bg=BG_CARD)
+                row1.pack(fill=tk.X)
+                tk.Label(
+                    row1, text=f"✦ {p.name}", bg=BG_CARD, fg=ACCENT_GOLD,
+                    font=(FONT_NAME, 11, "bold"),
+                ).pack(side=tk.LEFT)
+                tk.Label(
+                    row1,
+                    text="【当前已触发】" if is_trig else "【常驻 / 未触发】",
+                    bg="#1C3B2B" if is_trig else "#171923",
+                    fg=ACCENT_GREEN if is_trig else FG_MUTED,
+                    padx=7, pady=2, font=(FONT_NAME, 8, "bold"),
+                ).pack(side=tk.RIGHT)
+
+                tk.Label(
+                    card, text=self._get_passive_desc(p),
+                    bg=BG_CARD_ALT, fg=FG_TEXT, padx=10, pady=8,
+                    font=(FONT_NAME, 9), anchor="w", wraplength=540, justify=tk.LEFT,
+                ).pack(fill=tk.X, pady=(6, 0))
+
+        self._center_toplevel(dlg)
+        dlg.focus_set()
+
     # ---- 外置角色卡弹窗 ----
     def _open_prompt_dialog(self, payload: Dict[str, Any]) -> None:
         prompt: str = payload["prompt"]
@@ -2761,6 +3167,7 @@ class GameWindow:
         self._coin_event.set()
         self._clash_start_event.set()
         self._input_event.set()
+        self._close_inspect_dialog()
         if self._active_dialog is not None:
             try:
                 self._active_dialog.destroy()
