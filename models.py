@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -54,6 +55,7 @@ class DamageContext:
     def mul_ratio(self, numerator: int, denominator: int) -> None:
         self.damage = floor_mul(self.damage, numerator, denominator)
 
+
 class Skill:
     """技能基类"""
 
@@ -73,6 +75,7 @@ class Skill:
         allow_ally_target: Optional[bool] = None,  # None=跟随引擎设置；True=允许选队友；False=禁止选队友
         tags: Optional[Set[str]] = None,
         extra_data: Optional[Dict[str, Any]] = None,
+        description: str = "",                  # 技能介绍
     ):
         self.skill_id = skill_id
         self.name = name
@@ -100,6 +103,7 @@ class Skill:
         self.allow_ally_target: Optional[bool] = allow_ally_target
         self.tags: Set[str] = set(tags) if tags else set()
         self.extra_data: Dict[str, Any] = dict(extra_data) if extra_data else {}
+        self.description: str = description
 
     def has_unbreakable(self) -> bool:
         return self.unbreakable or any(c.unbreakable for c in self.coins)
@@ -128,6 +132,20 @@ class Skill:
             formula += "[群攻]"
         return formula
 
+    def get_description(self) -> str:
+        """获取技能介绍：优先显式 description，其次 extra_data['description']，最后读取子类 docstring"""
+        desc = (getattr(self, "description", "") or "").strip()
+        if desc:
+            return desc
+        extra_desc = (self.extra_data.get("description") or "").strip() if self.extra_data else ""
+        if extra_desc:
+            return extra_desc
+        if type(self) is not Skill:
+            doc = inspect.getdoc(type(self))
+            if doc:
+                return doc.strip()
+        return "暂无技能介绍。"
+
     def clone(self) -> "Skill":
         cls = self.__class__
         if cls is Skill:
@@ -146,12 +164,14 @@ class Skill:
                 allow_ally_target=self.allow_ally_target,
                 tags=set(self.tags),
                 extra_data=dict(self.extra_data),
+                description=self.description,
             )
         obj = cls.__new__(cls)
         obj.__dict__.update(self.__dict__)
         obj.coins = [c.clone() for c in self.coins]
         obj.tags = set(self.tags)
         obj.extra_data = dict(self.extra_data)
+        obj.description = getattr(self, "description", "")
         return obj
 
     # ---- 钩子方法 ----
@@ -240,6 +260,17 @@ class Passive:
         self.last_triggered_turn: int = -1
         self.last_triggered_round: int = -1
         self._listener_ids: List[int] = []
+
+    def get_description(self) -> str:
+        """获取被动介绍：优先显式 description，其次子类 docstring"""
+        desc = (getattr(self, "description", "") or "").strip()
+        if desc:
+            return desc
+        if type(self) is not Passive:
+            doc = inspect.getdoc(type(self))
+            if doc:
+                return doc.strip()
+        return "暂无被动介绍。"
 
     def bind(
         self,
@@ -350,6 +381,7 @@ class Character:
         action_slots: int = 1,
         custom_state: Optional[Dict[str, Any]] = None,
         bgm_tracks: Optional[List[Any]] = None,
+        extra_skills: Optional[List[Skill]] = None,
     ):
         self.char_id = char_id
         self.name = name
@@ -360,6 +392,7 @@ class Character:
 
         self.skill_template: List[Tuple[Skill, int]] = skill_template or []
         self.available_skills: List[Skill] = []
+        self.extra_skills: List[Skill] = list(extra_skills) if extra_skills else []
 
         self.passives: List[Passive] = list(passives) if passives else []
         self.statuses: Dict[str, StatusEffect] = {}
@@ -382,6 +415,69 @@ class Character:
 
     def get_usable_skills(self, engine: "CombatEngine") -> List[Skill]:
         return [s for s in self.available_skills if s.can_use(engine, self)]
+
+    def get_skill_catalog(self) -> List[Dict[str, Any]]:
+        """汇总角色的模板技能、当前手牌技能及衍生/特殊技能，供界面展示"""
+        entries: List[Dict[str, Any]] = []
+        seen: Dict[Tuple[str, str], int] = {}
+
+        hand_snapshot = list(self.available_skills)
+        hand_counts: Dict[Tuple[str, str], int] = {}
+        for sk in hand_snapshot:
+            key = (sk.skill_id or sk.name, sk.name)
+            hand_counts[key] = hand_counts.get(key, 0) + 1
+
+        for proto, tpl_count in list(self.skill_template):
+            key = (proto.skill_id or proto.name, proto.name)
+            if key in seen:
+                entries[seen[key]]["template_count"] += tpl_count
+            else:
+                seen[key] = len(entries)
+                entries.append(
+                    {
+                        "skill": proto,
+                        "source": "template",
+                        "template_count": tpl_count,
+                        "hand_count": hand_counts.get(key, 0),
+                    }
+                )
+
+        for sk in hand_snapshot:
+            key = (sk.skill_id or sk.name, sk.name)
+            if key not in seen:
+                seen[key] = len(entries)
+                entries.append(
+                    {
+                        "skill": sk,
+                        "source": "hand",
+                        "template_count": 0,
+                        "hand_count": hand_counts.get(key, 0),
+                    }
+                )
+
+        extra_pool: List[Skill] = list(getattr(self, "extra_skills", []))
+        custom_extra = (
+            self.custom_state.get("extra_skills")
+            if isinstance(getattr(self, "custom_state", None), dict)
+            else None
+        )
+        if isinstance(custom_extra, (list, tuple)):
+            extra_pool.extend(s for s in custom_extra if isinstance(s, Skill))
+
+        for sk in extra_pool:
+            key = (sk.skill_id or sk.name, sk.name)
+            if key not in seen:
+                seen[key] = len(entries)
+                entries.append(
+                    {
+                        "skill": sk,
+                        "source": "extra",
+                        "template_count": 0,
+                        "hand_count": hand_counts.get(key, 0),
+                    }
+                )
+
+        return entries
 
     def get_status(self, name: str) -> Optional[StatusEffect]:
         return self.statuses.get(name)
