@@ -1086,7 +1086,7 @@ class GameWindow:
                 self._refresh_rosters()
 
             self._bind_recursive(card, "<Button-1>", _on_left)
-            self._bind_right_click(card, lambda t=team, i: int = idx: self._remove_char_at(t, i))
+            self._bind_right_click(card, lambda t=team, i=idx: self._remove_char_at(t, i))
 
     def _add_char(self, team: str) -> None:
         if self._selected_lib_idx is None or not (0 <= self._selected_lib_idx < len(self.available_files)):
