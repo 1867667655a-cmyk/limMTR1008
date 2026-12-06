@@ -33,3 +33,6 @@ fw0+7做的群攻有bug,现已修复,更新了engine/combat.py、main.py
 
 2026/12/6 15:44
 fvv0+7上传的gui有bug,现已修复
+
+2026/12/7 00:30
+技能内的触发DOT能够吃到伤害增加效果，现已修复，更改了engine/statuses.py
