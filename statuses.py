@@ -217,7 +217,7 @@ class RuptureStatus(StatusEffect):
 
 
 class DamageDownStatus(StatusEffect):
-    """伤害下降 [减益]：造成的伤害每层减少 10%（向下取整），每回合清零"""
+    """伤害下降 [减益]：造成的伤害每层减少 10%（向下取整，DoT 不生效），每回合清零"""
 
     def __init__(self, stacks: int = 1):
         super().__init__("伤害下降", stacks=stacks, category="debuff")
@@ -230,6 +230,8 @@ class DamageDownStatus(StatusEffect):
     def _on_calc_damage(self, ctx: EventContext) -> None:
         dmg_ctx: DamageContext = ctx.data["damage_context"]
         if dmg_ctx.attacker is not self.owner or self.stacks <= 0 or dmg_ctx.damage <= 0:
+            return
+        if dmg_ctx.is_dot:
             return
         before = dmg_ctx.damage
         rate = max(0, 100 - 10 * self.stacks)
@@ -453,7 +455,7 @@ class StrengthStatus(StatusEffect):
 
 
 class DamageUpStatus(StatusEffect):
-    """伤害提升 [增益]：造成的伤害每层增加 10%（向下取整），每回合清零"""
+    """伤害提升 [增益]：造成的伤害每层增加 10%（向下取整，DoT 不生效），每回合清零"""
 
     def __init__(self, stacks: int = 1):
         super().__init__("伤害提升", stacks=stacks, category="buff")
@@ -466,6 +468,8 @@ class DamageUpStatus(StatusEffect):
     def _on_calc_damage(self, ctx: EventContext) -> None:
         dmg_ctx: DamageContext = ctx.data["damage_context"]
         if dmg_ctx.attacker is not self.owner or self.stacks <= 0 or dmg_ctx.damage <= 0:
+            return
+        if dmg_ctx.is_dot:
             return
         before = dmg_ctx.damage
         pct = 100 + 10 * self.stacks
