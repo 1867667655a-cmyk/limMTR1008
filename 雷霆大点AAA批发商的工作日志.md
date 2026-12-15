@@ -11,3 +11,4 @@ v2改了main，models，combot：打队友
                   "portrait": "sukuna.png",}
 改了bgm.py、combat.py、__init__.py、gui.py 空格键暂停 选错技能后右键快捷撤回 选完技能之后按空格开始拼点
 改了phantom_blade.py（补全衍生追击技登记）其他是models.py，gui新增技能介绍与被动介绍
+2026年12月15号  更改了选人页面，并且添加了设置按钮  改了gui
