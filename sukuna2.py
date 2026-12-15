@@ -19,7 +19,7 @@ from engine import (
     floor_val,
 )
 
-SUKUNA_MAX_HP = 100000
+SUKUNA_MAX_HP = 1000
 MAX_EXCITEMENT = 10  # [待确认] 兴致上限，如需其他数值可直接修改此常量
 AIZO_AUDIO_PATH = r"C:\Users\jntmQ\Desktop\AIZO.mp3"
 AIZO_DURATION_SEC = 215.0
@@ -192,7 +192,7 @@ class EnemyBurnoutStatus(StatusEffect):
                 if had_buffs:
                     self._restore_suspended_buffs(engine, owner)
                 else:
-                    engine.log(f"  [术式恢复] {owner.name} 的术式熔断结束！")
+                    engine.log(f"  [术式恢复] {owner.name} 的术式熔断结束")
         finally:
             self._restoring = False
 
@@ -257,7 +257,7 @@ class SukunaSkill2(Skill):
 
         if reroll_count >= 3:
             burst_bleed = True
-            engine.log(f"  [重投上限] {actor.name} 的【{self.name}】连续重投3次，停止重投并触发流血引爆！")
+            engine.log(f"  [重投上限] {actor.name} 的【{self.name}】连续重投3次，停止重投并触发流血引爆")
 
         if fragile_hits:
             action.extra["s2_fragile_hits"] = fragile_hits
@@ -272,7 +272,7 @@ class SukunaSkill2(Skill):
         if action.extra.get("s2_burst_bleed") and target.alive:
             bleed = target.get_status_stacks("流血")
             if bleed > 0:
-                engine.log(f"  [流血引爆] {target.name} 引爆 {bleed} 层流血，扣除 {bleed} 点生命！")
+                engine.log(f"  [流血引爆] {target.name} 引爆 {bleed} 层流血，扣除 {bleed} 点生命")
                 engine.apply_damage(
                     attacker=action.actor,
                     target=target,
@@ -310,7 +310,7 @@ class SukunaSkill3(Skill):
 
 
 class FugaSkill(Skill):
-    """「灶」：15+5+5（流血×1.5并转化为烧伤；领域内威力+场上流血÷2且改为群攻）"""
+    """「灶」：15+5+5+5（流血×1.5并转化为烧伤；领域内威力+场上流血÷2且改为群攻）"""
 
     def __init__(self):
         super().__init__(
@@ -318,7 +318,7 @@ class FugaSkill(Skill):
             name="「灶」",
             tier="EX",
             base_power=15,
-            coins=[Coin(5), Coin(5)],
+            coins=[Coin(5), Coin(5), Coin(5)],
             tags=_TAG_TRIGGERED,
         )
 
@@ -350,7 +350,7 @@ class FugaSkill(Skill):
             bonus = floor_div(total_bleed, 2)
             if bonus > 0:
                 roll_state["base_power"] = floor_val(roll_state["base_power"] + bonus)
-                engine.log(f"  [领域·灶] 吸收场上 {total_bleed} 层流血，威力 +{bonus}！")
+                engine.log(f"  [领域·灶] 吸收场上 {total_bleed} 层流血，威力 +{bonus}")
 
     def on_hit(self, engine, action: Action, target: Character, dmg_ctx: DamageContext) -> None:
         bleed = target.get_status_stacks("流血")
@@ -358,7 +358,7 @@ class FugaSkill(Skill):
             burn_gain = floor_mul(bleed, 15, 10)
             engine.set_status_stacks(target, "流血", 0)
             engine.apply_status(target, "烧伤", burn_gain, source=action.actor)
-            engine.log(f"  [「灶」转化] {target.name} 的 {bleed} 层流血转化为 {burn_gain} 层烧伤！")
+            engine.log(f"  [「灶」转化] {target.name} 的 {bleed} 层流血转化为 {burn_gain} 层烧伤")
 
 
 class WorldCuttingSlashSkill(Skill):
@@ -373,6 +373,7 @@ class WorldCuttingSlashSkill(Skill):
             coins=[Coin(30)],
             clashable=False,
             tags=_TAG_WCS,
+            target_type="all_enemies",
         )
         self.chant: bool = chant
 
@@ -408,7 +409,7 @@ class WorldCuttingSlashSkill(Skill):
             if target.alive:
                 target.hp = 0
                 target.alive = False
-                engine.log(f"  [空间斩] 无视锁血，直接斩杀 {target.name}！")
+                engine.log(f"  [空间斩] 无视锁血，直接斩杀 {target.name}")
                 target_passive = _get_sukuna_passive(target)
                 if target_passive:
                     if target_passive.domain_turns_left > 0:
@@ -465,7 +466,7 @@ class ReverseCursedTechniqueSkill(Skill):
         if passive:
             passive.sync_hand_skills(engine, actor)
 
-        engine.log(f"  [反转术式] {actor.name} 使用完毕，请继续选择本回合要使用的技能！")
+        engine.log(f"  [反转术式] {actor.name} 使用完毕，请继续选择本回合要使用的技能")
         slot_idx = action.extra.get("slot_idx", 0)
         if actor.ai_selector:
             next_act = actor.ai_selector(engine, actor, slot_idx, list(engine.current_turn_selections))
@@ -708,8 +709,8 @@ class SukunaCorePassive(Passive):
                 self.mahoraga_kill_countdown = 15
                 self._mahoraga_countdown_started_turn = engine.global_turn
                 engine.log(
-                    f"  [★ 十种影法术·魔虚罗 ★] {owner.name} 已完全适应 3 个敌方技能，"
-                    f"进入 15 回合处刑倒计时（倒计时结束将直接击杀敌方）！"
+                    f"  [十种影法术·魔虚罗 ] {owner.name} 已完全适应 3 个敌方技能，"
+                    f"进入 15 回合处刑倒计时（倒计时结束将直接击杀敌方）"
                 )
 
     def _execute_mahoraga_verdict(self, engine) -> None:
@@ -724,7 +725,7 @@ class SukunaCorePassive(Passive):
             return
 
         engine.log(
-            f"  [★ 魔虚罗·15回合倒计时结束 ★] 适应完毕，"
+            f"  [魔虚罗·15回合倒计时结束 ] 适应完毕，"
             f"{owner.name} 的魔虚罗直接将敌方全部击杀！"
         )
         exec_ctx = DamageContext(
@@ -776,7 +777,7 @@ class SukunaCorePassive(Passive):
             if part is not None and part.alive:
                 part.hp = 0
                 part.alive = False
-                engine.log(f"  [躯体崩解] {self.owner.name} 阵亡，【{part.name}】随之消散！")
+                engine.log(f"  [躯体崩解] {self.owner.name} 阵亡，【{part.name}】随之消散")
 
     def _add_excitement(self, amount: int) -> int:
         if amount <= 0 or self.excitement >= MAX_EXCITEMENT:
@@ -889,7 +890,7 @@ class SukunaCorePassive(Passive):
                 fuga_skill.unbreakable = True
 
             engine.log(
-                f"  [★ 好不容易来了点兴致就和你玩玩吧 ★] {opp.name} 已连续拼输 10 次！"
+                f"  [好不容易来了点兴致就和你玩玩吧] {opp.name} 已连续拼输 10 次！"
             )
             self._activate_aizo_bgm(engine, reason="好不容易来了点兴致就和你玩玩吧")
             engine.log(
@@ -900,9 +901,9 @@ class SukunaCorePassive(Passive):
             engine.apply_status(owner, "易损", 10, source=None)
             engine.apply_status(opp, "易损", 10, source=None)
             engine.log(
-                f"  [好不容易来了点兴致就和你玩玩吧] 双方获得 10 层易损！"
+                f"  [好不容易来了点兴致就和你玩玩吧] 双方获得 10 层易损"
                 f"{owner.name} 以【{fuga_skill.name}({fuga_skill.format_formula()})】"
-                f"与 {opp.name} 最大点数技能【{enemy_skill.name}({enemy_skill.format_formula()})】展开拼点！"
+                f"与 {opp.name} 最大点数技能【{enemy_skill.name}({enemy_skill.format_formula()})】展开拼点"
             )
 
             fuga_act = Action(
@@ -963,7 +964,7 @@ class SukunaCorePassive(Passive):
         self.domain_turns_left = 0
         self.burnout_active = True
         engine.log(
-            f"  [领域破碎] {owner.name} 在领域对拼中落败，【伏魔御厨子】破碎并提前取消，{owner.name} 进入术式熔断！"
+            f"  [领域破碎] {owner.name} 在领域对拼中落败，【伏魔御厨子】破碎并提前取消，{owner.name} 进入术式熔断"
         )
         self._on_domain_ended(engine)
 
@@ -1014,7 +1015,7 @@ class SukunaCorePassive(Passive):
         self._activate_aizo_bgm(engine, reason="领域对拼")
 
         engine.log(
-            f"  [★ 领域对拼 ★] {opp.name} 在【伏魔御厨子】内展开群攻【{orig_skill_name}】，"
+            f"  [领域对拼] {opp.name} 在【伏魔御厨子】内展开群攻【{orig_skill_name}】，"
             f"{owner.name} 使用【「灶」】展开领域对拼！"
         )
         engine._resolve_clash(fuga_act, enemy_aoe_act)
@@ -1081,7 +1082,7 @@ class SukunaCorePassive(Passive):
                 return
 
             engine.log(
-                f"  [反转术式] {owner.name} 当前生命（{owner.hp}）若扣除 {five_pct} HP 将阵亡或进入锁血，切换至正常回血！"
+                f"  [反转术式] {owner.name} 当前生命（{owner.hp}）若扣除 {five_pct} HP 将阵亡或进入锁血，切换至正常回血"
             )
 
         self._apply_healing(engine, five_pct, reason="反转术式")
@@ -1100,7 +1101,7 @@ class SukunaCorePassive(Passive):
             if enemies_high_bleed and isinstance(sk, SukunaSkill3):
                 sk = FugaSkill()
                 skills[i] = sk
-                engine.log(f"  [「灶」显现] 检测到敌方流血 ≥ 10，【{SukunaSkill3().name}】转化为【{sk.name}】！")
+                engine.log(f"  [「灶」显现] 检测到敌方流血 ≥ 10，【{SukunaSkill3().name}】转化为【{sk.name}】")
             if isinstance(sk, FugaSkill):
                 if domain_on:
                     sk.is_aoe = True
@@ -1159,12 +1160,12 @@ class SukunaCorePassive(Passive):
     # ------------------------------------------------------------------
     def _on_game_start(self, ctx: EventContext) -> None:
         if self.owner:
-            ctx.engine.log(f"  [咒术师] {self.owner.name} 开局获得 {self.cursed_energy} 层咒力！")
+            ctx.engine.log(f"  [诅咒之王] {self.owner.name} 开局获得 {self.cursed_energy} 层咒力")
 
     def _on_round_start(self, ctx: EventContext) -> None:
         if self.burnout_active and self.owner and self.owner.alive:
             self.burnout_active = False
-            ctx.engine.log(f"  [术式恢复] {self.owner.name} 的术式熔断结束，术式被动恢复生效！")
+            ctx.engine.log(f"  [术式恢复] {self.owner.name} 的术式熔断结束，术式被动恢复生效")
             self._try_activate_domain(ctx.engine)
 
     def _on_round_end(self, ctx: EventContext) -> None:
@@ -1178,7 +1179,7 @@ class SukunaCorePassive(Passive):
             self._apply_healing(engine, heal_amt, reason="十种影法术·嵌合兽")
 
         if self.rct_count >= 1:
-            engine.log(f"  [反转术式溢出] {owner.name} 的反转术式已满，溢出自动施放！")
+            engine.log(f"  [反转术式溢出] {owner.name} 的反转术式已满，溢出自动施放")
             self.execute_rct(engine, owner)
         else:
             self.rct_count = 1
@@ -1194,7 +1195,7 @@ class SukunaCorePassive(Passive):
             self.domain_turns_left = duration
             engine.log(f"  [{owner.name}] 领域展开  「伏魔御厨子」")
             engine.log(
-                f"  [领域展开] {owner.name} 展开【伏魔御厨子】（持续 {duration} 回合）！"
+                f"  [领域展开] {owner.name} 展开【伏魔御厨子】（持续 {duration} 回合）"
             )
             self._maintain_domain_bleed(engine)
 
@@ -1231,7 +1232,7 @@ class SukunaCorePassive(Passive):
         if owner.hp <= floor_mul(owner.max_hp, 90, 100):
             self.mahoraga_enabled = True
             engine.log(f"  [{owner.name}] 「别会错意了，这下是三打一」")
-            engine.log(f"  [十种影法术·魔虚罗] {owner.name} 生命低于90%，法阵转动，开启魔虚罗适应！")
+            engine.log(f"  [十种影法术·魔虚罗] {owner.name} 生命低于90%，法阵转动，开启魔虚罗适应")
 
     def _on_turn_start(self, ctx: EventContext) -> None:
         engine = ctx.engine
@@ -1250,7 +1251,7 @@ class SukunaCorePassive(Passive):
         engine.log(f"  [咒术师] {owner.name} 回合开始咒力 +1（当前: {self.cursed_energy}）")
 
         if self.domain_active():
-            engine.log(f"  [伏魔御厨子] 领域剩余 {self.domain_turns_left} 回合，斩击遍布战场！")
+            engine.log(f"  [伏魔御厨子] 领域剩余 {self.domain_turns_left} 回合，斩击遍布战场")
             for c in engine.get_living_characters():
                 if c is not owner and not self._is_body_part(c):
                     engine.apply_status(c, "流血", 8, source=owner)
@@ -1373,8 +1374,8 @@ class SukunaCorePassive(Passive):
                         enemies = engine.get_enemies(owner)
                         if enemies:
                             engine.log(
-                                f"  [★ 空间斩再临 ★] 双嘴与四手同时在场且连续3回合拼点全胜"
-                                f"（共 {self.wcs_challenge_wins} 次胜利），{owner.name} 再释放一次【空间斩】！"
+                                f"  [空间斩再临] 双嘴与四手同时在场且连续3回合拼点全胜"
+                                f"（共 {self.wcs_challenge_wins} 次胜利），{owner.name} 再释放一次【空间斩】"
                             )
                             engine.enqueue_action(
                                 Action(
@@ -1413,7 +1414,7 @@ class SukunaCorePassive(Passive):
         if char.team != owner.team:
             blocked_round = self.blocked_pursuit_targets_round.get(id(char))
             if blocked_round == engine.round_num and ctx.data["slot_idx"] > 0:
-                engine.log(f"  [头抬太高了] {char.name} 本轮额外行动被取消！")
+                engine.log(f"  [头抬太高了] {char.name} 本轮额外行动被取消")
                 ctx.cancelled = True
                 return
 
@@ -1450,7 +1451,7 @@ class SukunaCorePassive(Passive):
         if self.domain_active() and action.actor.team != owner.team and action.skill is not None:
             tgt = action.actor
             loss = max(1, floor_mul(tgt.max_hp, 1, 100))
-            engine.log(f"  [伏魔御厨子] {tgt.name} 在领域内行动，受到 {loss} 点切割伤害！")
+            engine.log(f"  [伏魔御厨子] {tgt.name} 在领域内行动，受到 {loss} 点切割伤害")
             engine.apply_damage(
                 attacker=owner,
                 target=tgt,
@@ -1614,12 +1615,12 @@ class SukunaCorePassive(Passive):
                     for c in roll_state["coins"]:
                         c.value = 0
                     ctx.engine.log(
-                        f"  [适应一·15层] {actor.name} 的【{skill.name}】数值已完全被归零！"
+                        f"  [适应一·15层] {actor.name} 的【{skill.name}】数值已完全被归零"
                     )
                 elif lvl >= 10:
-                    roll_state["base_power"] -= 3
+                    roll_state["base_power"] -= 5
                     ctx.engine.log(
-                        f"  [适应一·10层] {actor.name} 的【{skill.name}】对宿傩威力 -3！"
+                        f"  [适应一·10层] {actor.name} 的【{skill.name}】对宿傩威力 -3"
                     )
 
     def _on_before_roll_detect_opp_buff(self, ctx: EventContext) -> None:
@@ -1690,10 +1691,10 @@ class SukunaCorePassive(Passive):
                     act.extra["_sukuna_blocked"] = prev_blk + (owner,)
             elif prev_blk is not owner:
                 act.extra["_sukuna_blocked"] = (prev_blk, owner)
-            engine.log(f"  [迎击胜出] {owner.name} 压制碎红币，使其无法对宿傩生效并反击！")
+            engine.log(f"  [迎击胜出] {owner.name} 压制碎红币，使其无法对宿傩生效并反击")
             engine._execute_skill_hits(counter_act, r_sukuna)
         else:
-            engine.log(f"  [迎击失利] 碎红币继续命中 {owner.name}！")
+            engine.log(f"  [迎击失利] 碎红币继续命中 {owner.name}")
 
     def _on_clash_start(self, ctx: EventContext) -> None:
         owner = self.owner
@@ -1882,11 +1883,11 @@ class SukunaCorePassive(Passive):
 
             if self.burnout_active:
                 self.burnout_active = False
-                engine.log(f"  [黑闪] {owner.name} 立即解除术式熔断！")
+                engine.log(f"  [黑闪] {owner.name} 立即解除术式熔断")
             self.cursed_energy += 15
 
             engine.log(
-                f"  [★ 黑闪 ★] {owner.name} 与 {opp_act.actor.name} 点数差 1！"
+                f"  [黑闪] {owner.name} 与 {opp_act.actor.name} 点数差 1！"
                 f"技能转为红币且点数 ×2.5 -> {s_roll}，获得20层呼吸、15层咒力（当前:{self.cursed_energy}），"
                 f"回复/负面倍率提升至 {self.black_flash_mult_pct / 100:.1f}x！"
             )
@@ -1963,7 +1964,7 @@ class SukunaCorePassive(Passive):
             )
 
         if self.true_form_triggered and opp.alive:
-            engine.log(f"  [神武解] {owner.name} 拼点胜利，发动【神武解】追击！")
+            engine.log(f"  [神武解] {owner.name} 拼点胜利，发动【神武解】追击")
             engine.enqueue_action(
                 Action(
                     actor=owner,
@@ -1996,8 +1997,8 @@ class SukunaCorePassive(Passive):
                     self.wcs_challenge_wins = 0
                     self.wcs_challenge_failed = False
                     engine.log(
-                        f"  [★ 空间斩前置达成 ★] 双嘴四手在场已拼胜5次！"
-                        f"接下来 3 回合内若拼点全部胜利，将再释放一次【空间斩】！"
+                        f"  [空间斩前置达成 ] 双嘴四手在场已拼胜5次！"
+                        f"接下来 3 回合内若拼点全部胜利，将再释放一次【空间斩】"
                     )
 
     def _on_clash_lose(self, ctx: EventContext) -> None:
@@ -2033,7 +2034,7 @@ class SukunaCorePassive(Passive):
 
         if self.wcs_challenge_active:
             self.wcs_challenge_failed = True
-            ctx.engine.log("  [空间斩蓄势中断] 宿傩拼点失利，3回合全胜条件中断并重置！")
+            ctx.engine.log("  [空间斩蓄势中断] 宿傩拼点失利，3回合全胜条件中断并重置")
             self._reset_wcs_challenge()
 
     def _on_clash_cancel_99(self, ctx: EventContext) -> None:
@@ -2044,7 +2045,7 @@ class SukunaCorePassive(Passive):
         act2: Action = ctx.data["action2"]
         if owner in (act1.actor, act2.actor):
             self.wcs_challenge_failed = True
-            ctx.engine.log("  [空间斩蓄势中断] 拼点平局取消未获胜，3回合全胜条件重置！")
+            ctx.engine.log("  [空间斩蓄势中断] 拼点平局取消未获胜，3回合全胜条件重置")
             self._reset_wcs_challenge()
 
     # ------------------------------------------------------------------
@@ -2055,7 +2056,7 @@ class SukunaCorePassive(Passive):
         if self.blocked_pursuit_targets_round.get(id(action.actor)) == ctx.engine.round_num:
             if action.is_pursuit or action.extra.get("is_extra_action"):
                 action.cancelled = True
-                ctx.engine.log(f"  [头抬太高了] 拦截了 {action.actor.name} 的额外行动！")
+                ctx.engine.log(f"  [头抬太高了] 拦截了 {action.actor.name} 的额外行动")
 
     def _on_unbreakable_start(self, ctx: EventContext) -> None:
         owner = self.owner
@@ -2077,7 +2078,7 @@ class SukunaCorePassive(Passive):
             pending.append(id(owner))
             ctx.engine.log(
                 f"  [好好的品尝自己的那份不幸不就好了] 面对 {act.actor.name} 的碎红币进攻，"
-                f"{owner.name} 准备使用额外【捌·连斩】迎击拼点！"
+                f"{owner.name} 准备使用额外【捌·连斩】迎击拼点"
             )
 
     # ------------------------------------------------------------------
@@ -2168,7 +2169,7 @@ class SukunaCorePassive(Passive):
             if lvl >= 15:
                 dmg_ctx.damage = 0
                 dmg_ctx.cancelled = True
-                ctx.engine.log(f"  [适应一·15层] 完全免疫 {dmg_ctx.skill.name} 的伤害！")
+                ctx.engine.log(f"  [适应一·15层] 完全免疫 {dmg_ctx.skill.name} 的伤害")
                 return
             elif lvl >= 5:
                 dmg_ctx.mul_percent(70)
@@ -2212,7 +2213,7 @@ class SukunaCorePassive(Passive):
             ctx.engine.log(
                 f"  [就当给你一个安慰奖吧] 抵挡 {blocked} 点技能伤害"
                 f"（剩余 {dmg_ctx.damage}），"
-                f"{owner.name} 失去 {loss} HP 与 1 次反转术式！"
+                f"{owner.name} 失去 {loss} HP 与 1 次反转术式"
             )
             ctx.engine._check_death(owner, killer=dmg_ctx.attacker)
             ctx.engine.bgm.evaluate(reason="宿傩安慰奖自损")
@@ -2253,9 +2254,9 @@ class SukunaCorePassive(Passive):
         engine = ctx.engine
         if self.excitement >= MAX_EXCITEMENT:
             engine.log(
-                f"  [抱歉抱歉，原本想把你切成三段的] {target.name} 以增益抵消了伤害！"
+                f"  [抱歉抱歉，原本想把你切成三段的] {target.name} 以增益抵消了伤害"
                 f"{owner.name} 兴致已满（{self.excitement}/{MAX_EXCITEMENT}），"
-                f"不加兴致并立即追击伤害 ×2 的【捌·连斩】！"
+                f"不加兴致并立即追击伤害 ×2 的【捌·连斩】"
             )
             engine.enqueue_action(
                 Action(
@@ -2334,7 +2335,7 @@ class SukunaCorePassive(Passive):
                         if lvl >= 10:
                             halved = floor_div(st_obj.stacks, 2)
                             engine.set_status_stacks(tgt, st_name, halved)
-                            engine.log(f"  [适应三·10层] {tgt.name} 的 {st_name} 层数减半为 {halved}！")
+                            engine.log(f"  [适应三·10层] {tgt.name} 的 {st_name} 层数减半为 {halved}")
 
         if dmg_ctx.target is owner and actual_loss > 0:
             self._check_mahoraga_unlock(engine)
@@ -2361,16 +2362,20 @@ class SukunaCorePassive(Passive):
                         part.alive = False
                         engine.log(f"  [为咒术而生的肉体] 【{part.name}】已被破坏！")
                         if not self._get_living_parts():
-                            engine.log("  [为咒术而生的肉体] 「双嘴」与「四手」已全部破坏！")
+                            engine.log("  [为咒术而生的肉体] 「双嘴」与「四手」已全部破坏")
                             if self.wcs_challenge_active:
                                 self._reset_wcs_challenge()
 
-            if actual_loss >= 150 and self.technique_active():
+            if (
+                actual_loss >= 150
+                and self.technique_active()
+                and not self.mahoraga_permanently_disabled
+            ):
                 self.heavy_hit_count_150 += 1
                 if self.heavy_hit_count_150 == 1:
                     self.chimera_heal_disabled = True
                     engine.log(f"  [嵌合兽破坏] {owner.name} 单次承受 {actual_loss} 伤害，失去嵌合兽回血！")
-                elif self.heavy_hit_count_150 >= 2:
+                elif self.heavy_hit_count_150 == 2:
                     self.mahoraga_enabled = False
                     self.mahoraga_permanently_disabled = True
                     self.adapt1_skills.clear()
@@ -2379,7 +2384,7 @@ class SukunaCorePassive(Passive):
                     self.adapted_skills_count = 0
                     if self.mahoraga_kill_countdown >= 0:
                         self.mahoraga_kill_countdown = -1
-                        engine.log("  [魔虚罗破坏] 魔虚罗已被破坏，处刑倒计时中止！")
+                        engine.log("  [魔虚罗破坏] 魔虚罗已被破坏，处刑倒计时中止")
                     engine.log(f"  [魔虚罗破坏] {owner.name} 再次承受 ≥150 伤害，魔虚罗失效并清空所有适应！")
 
             if (
@@ -2426,7 +2431,7 @@ class SukunaCorePassive(Passive):
                 if skey and self.adapt1_skills.get(skey, 0) >= 15:
                     ctx.cancelled = True
                     ctx.engine.log(
-                        f"  [适应一·15层] {source.name} 的技能所有数值已归零，无法施加 {status_name}！"
+                        f"  [适应一·15层] {source.name} 的技能所有数值已归零，无法施加 {status_name}"
                     )
                     return
 
@@ -2438,7 +2443,7 @@ class SukunaCorePassive(Passive):
             and self.adapt2_debuffs.get(status_name, 0) >= 15
         ):
             ctx.cancelled = True
-            ctx.engine.log(f"  [适应二·15层] {owner.name} 已完全免疫 {status_name} 的施加！")
+            ctx.engine.log(f"  [适应二·15层] {owner.name} 已完全免疫 {status_name} 的施加")
             return
 
         if (
@@ -2495,7 +2500,7 @@ class SukunaCorePassive(Passive):
                 target = enemies[0] if enemies else None
 
             if target is not None and owner.alive:
-                engine.log(f"  [也就是说…是？赢了] {owner.name} 立即追击一发【空间斩】！")
+                engine.log(f"  [也就是说…是？赢了] {owner.name} 立即追击一发【空间斩】")
                 engine.enqueue_action(
                     Action(
                         actor=owner,
@@ -2516,8 +2521,8 @@ class SukunaCorePassive(Passive):
             ctx.cancelled = True
 
             engine.log(
-                f"  [★ 原身启动！ ★] {owner.name} 回复至 50% HP ({owner.hp}/{owner.max_hp})！"
-                f"获得【神武解】【安慰奖】【为咒术而生的肉体】（之后开启的领域持续回合 -2）！"
+                f"  [原身启动！] {owner.name} 回复至 50% HP ({owner.hp}/{owner.max_hp})"
+                f"获得【神武解】【安慰奖】【为咒术而生的肉体】（之后开启的领域持续回合 -2）"
             )
 
             self.mouth_part = SukunaBodyPart(
@@ -2532,7 +2537,7 @@ class SukunaCorePassive(Passive):
                 team=owner.team,
                 sukuna=owner,
             )
-            engine.log("  [为咒术而生的肉体] 场上追加可攻击部位：【双嘴】(100 HP) 与 【四手】(100 HP)！")
+            engine.log("  [为咒术而生的肉体] 场上追加可攻击部位：【双嘴】(100 HP) 与 【四手】(100 HP)")
 
             target = killer if (killer and killer.alive and killer is not owner) else None
             if target is None:
