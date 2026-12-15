@@ -68,6 +68,13 @@ BORDER_COLOR = "#343B52"
 FONT_NAME = "Microsoft YaHei UI"
 PIL_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 TK_EXTS = (".png", ".gif", ".ppm", ".pgm")
+GRID_AVATAR_SIZE = 96
+
+MODE_LABELS = {
+    "1": "1. 全员手动选技",
+    "2": "2. P1手动 + P2 AI",
+    "3": "3. 全员AI自动推演",
+}
 
 
 class _ScopedStdout:
@@ -177,7 +184,11 @@ class GUIRollHandler:
         self.app.check_abort()
         self.app.wait_if_paused()
         if engine.auto_roll:
-            end_t = time.monotonic() + max(0.0, self.auto_delay)
+            try:
+                delay = max(0.0, float(self.app.delay_var.get()))
+            except Exception:
+                delay = max(0.0, self.auto_delay)
+            end_t = time.monotonic() + delay
             while time.monotonic() < end_t:
                 self.app.check_abort()
                 self.app.wait_if_paused()
@@ -262,7 +273,7 @@ class GameWindow:
         self.available_files: List[Tuple[Path, str]] = []
         self.external_files: List[Path] = []
         self._char_meta_cache: Dict[Path, Tuple[float, Dict[str, Any]]] = {}
-        self._tk_image_cache: Dict[Tuple[str, float, int, int], Any] = {}
+        self._tk_image_cache: Dict[Tuple[str, float, int, int, bool], Any] = {}
         self._warned_no_pil_paths: set[str] = set()
 
         self.p1_paths: List[Path] = []
@@ -270,7 +281,9 @@ class GameWindow:
         self._selected_lib_idx: Optional[int] = None
         self._selected_p1_idx: Optional[int] = None
         self._selected_p2_idx: Optional[int] = None
-        self._lib_card_widgets: List[Tuple[tk.Frame, int]] = []
+        self._lib_tile_widgets: List[Dict[str, Any]] = []
+        self._lib_grid_cols: int = 0
+        self._lib_max_grid_cols_used: int = 0
 
         self.battle_size_mode_var = tk.StringVar(value="1v1")
         self.mode_var = tk.StringVar(value="2")
@@ -315,7 +328,7 @@ class GameWindow:
         self._coin_labels: List[tk.Label] = []
         self._active_dialog: Optional[tk.Toplevel] = None
         self._inspect_dialog: Optional[tk.Toplevel] = None
-        self.mode_buttons: Dict[str, tk.Button] = {}
+        self._settings_dialog: Optional[tk.Toplevel] = None
 
         self._init_styles()
         self.container = tk.Frame(self.root, bg=BG_DARK)
@@ -325,6 +338,7 @@ class GameWindow:
 
         self.root.bind("<space>", self._on_space_key)
         self.root.bind("<Return>", self._on_return_key)
+        self.root.bind("<Escape>", self._on_esc_key)
         self.root.bind("<KeyPress-a>", self._on_a_key)
         self.root.bind("<KeyPress-A>", self._on_a_key)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -351,7 +365,14 @@ class GameWindow:
         for w in self.container.winfo_children():
             w.destroy()
 
-    # ---- 立绘与通用事件辅助 ----
+    @staticmethod
+    def _safe_resolve(path: Path) -> Path:
+        try:
+            return path.resolve()
+        except Exception:
+            return path
+
+    # ---- 立绘、头部裁剪与通用事件辅助 ----
     def _supported_image_exts(self) -> Tuple[str, ...]:
         return PIL_EXTS if _HAS_PIL else TK_EXTS
 
@@ -371,10 +392,7 @@ class GameWindow:
         uniq_dirs: List[Path] = []
         seen_dirs: set[Path] = set()
         for d in search_dirs:
-            try:
-                rd = d.resolve()
-            except Exception:
-                rd = d
+            rd = self._safe_resolve(d)
             if rd not in seen_dirs and d.exists() and d.is_dir():
                 seen_dirs.add(rd)
                 uniq_dirs.append(d)
@@ -417,9 +435,9 @@ class GameWindow:
             if c.exists() and c.is_file():
                 ext = c.suffix.lower()
                 if ext in self._supported_image_exts():
-                    return c.resolve()
+                    return self._safe_resolve(c)
                 if not _HAS_PIL and ext in PIL_EXTS:
-                    key = str(c.resolve())
+                    key = str(self._safe_resolve(c))
                     if key not in self._warned_no_pil_paths:
                         self._warned_no_pil_paths.add(key)
                         print(
@@ -428,20 +446,104 @@ class GameWindow:
                         )
         return None
 
+    @staticmethod
+    def _crop_head_pil(img: Any) -> Any:
+        """从角色立绘中智能定位并裁剪出头部区域，供方形头像框展示"""
+        iw, ih = img.size
+        if iw <= 0 or ih <= 0:
+            return img
+
+        alpha = img.getchannel("A") if "A" in img.getbands() else None
+        has_transparency = False
+        mask = None
+        bx0, by0, bx1, by1 = 0, 0, iw, ih
+
+        if alpha is not None:
+            amin, amax = alpha.getextrema()
+            if amin < 240 and amax > 15:
+                mask = alpha.point(lambda a: 255 if a > 15 else 0)
+                bbox = mask.getbbox()
+                if bbox is not None:
+                    bx0, by0, bx1, by1 = bbox
+                    has_transparency = True
+
+        bw = max(1, bx1 - bx0)
+        bh = max(1, by1 - by0)
+
+        head_cx = bx0 + bw / 2.0
+        head_w = bw
+        if has_transparency and mask is not None:
+            top_slice_h = max(4, int(bh * (0.28 if bh >= bw * 1.25 else 0.36)))
+            top_mask = mask.crop((bx0, by0, bx1, min(by1, by0 + top_slice_h)))
+            tbox = top_mask.getbbox()
+            if tbox is not None and (tbox[2] - tbox[0]) >= 4:
+                hx0 = bx0 + tbox[0]
+                hx1 = bx0 + tbox[2]
+                head_cx = (hx0 + hx1) / 2.0
+                head_w = hx1 - hx0
+
+        aspect = bh / max(1, bw)
+        if has_transparency:
+            if head_w < bw * 0.50:
+                side = max(int(head_w * 1.26), int(bh * 0.27))
+            elif aspect >= 1.75:
+                side = max(int(bh * 0.26), int(head_w * 1.08))
+            elif aspect >= 1.25:
+                side = max(int(bh * 0.38), int(head_w * 1.08))
+            elif aspect > 1.05:
+                side = max(int(bh * 0.56), int(head_w * 1.08))
+            else:
+                side = min(bw, bh)
+        else:
+            if aspect >= 1.75:
+                side = int(bh * 0.30)
+            elif aspect >= 1.25:
+                side = int(bh * 0.44)
+            else:
+                side = min(bw, bh)
+
+        side = max(16, min(side, max(iw, ih)))
+
+        pad_top = int(side * 0.05) if has_transparency else 0
+        y0 = max(0, by0 - pad_top)
+        if not has_transparency and y0 + side > ih:
+            y0 = max(0, ih - side)
+
+        x0 = int(round(head_cx - side / 2.0))
+        if not has_transparency:
+            x0 = max(0, min(x0, max(0, iw - side)))
+            x1 = min(iw, x0 + side)
+            y1 = min(ih, y0 + side)
+            return img.crop((x0, y0, x1, y1))
+
+        canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        src_x0 = max(0, x0)
+        src_y0 = max(0, y0)
+        src_x1 = min(iw, x0 + side)
+        src_y1 = min(ih, y0 + side)
+        if src_x1 > src_x0 and src_y1 > src_y0:
+            patch = img.crop((src_x0, src_y0, src_x1, src_y1))
+            canvas.paste(patch, (src_x0 - x0, src_y0 - y0), patch)
+        return canvas
+
     def _load_portrait_photo(
-        self, portrait_path: Optional[Path], max_w: int, max_h: int
+        self,
+        portrait_path: Optional[Path],
+        max_w: int,
+        max_h: int,
+        head_only: bool = False,
     ) -> Optional[Any]:
         if portrait_path is None or not portrait_path.exists():
             return None
         max_w = max(16, int(max_w))
         max_h = max(16, int(max_h))
-        resolved = portrait_path.resolve()
+        resolved = self._safe_resolve(portrait_path)
         try:
             mtime = resolved.stat().st_mtime
         except OSError:
             return None
 
-        cache_key = (str(resolved), mtime, max_w, max_h)
+        cache_key = (str(resolved), mtime, max_w, max_h, bool(head_only))
         if cache_key in self._tk_image_cache:
             return self._tk_image_cache[cache_key]
 
@@ -449,27 +551,54 @@ class GameWindow:
             if _HAS_PIL and Image is not None and ImageTk is not None:
                 with Image.open(resolved) as im:
                     img = im.convert("RGBA")
+                    if head_only:
+                        img = self._crop_head_pil(img)
                     iw, ih = img.size
                     if iw <= 0 or ih <= 0:
                         return None
                     scale = min(max_w / iw, max_h / ih)
                     new_w = max(1, int(iw * scale))
                     new_h = max(1, int(ih * scale))
-                    resample = getattr(
-                        getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC
-                    )
+                    if head_only and iw <= 96 and ih <= 96 and scale > 1.0:
+                        resample = getattr(
+                            getattr(Image, "Resampling", Image), "NEAREST", Image.NEAREST
+                        )
+                    else:
+                        resample = getattr(
+                            getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC
+                        )
                     photo = ImageTk.PhotoImage(img.resize((new_w, new_h), resample))
             else:
                 img = tk.PhotoImage(file=str(resolved))
                 iw, ih = img.width(), img.height()
                 if iw <= 0 or ih <= 0:
                     return None
+                if head_only:
+                    aspect = ih / max(1, iw)
+                    if aspect >= 1.6:
+                        side = max(16, int(ih * 0.28))
+                    elif aspect >= 1.2:
+                        side = max(16, int(ih * 0.44))
+                    else:
+                        side = min(iw, ih)
+                    side = min(side, iw, ih)
+                    x0 = max(0, (iw - side) // 2)
+                    cropped = tk.PhotoImage()
+                    cropped.tk.call(cropped, "copy", img, "-from", x0, 0, x0 + side, side)
+                    img = cropped
+                    iw, ih = img.width(), img.height()
+                    if iw <= 0 or ih <= 0:
+                        return None
                 if iw > max_w or ih > max_h:
                     factor = max(1, math.ceil(max(iw / max_w, ih / max_h)))
                     img = img.subsample(factor, factor)
+                elif head_only and iw < max_w and ih < max_h:
+                    z = min(max_w // iw, max_h // ih)
+                    if z > 1:
+                        img = img.zoom(z, z)
                 photo = img
 
-            if len(self._tk_image_cache) > 200:
+            if len(self._tk_image_cache) > 250:
                 self._tk_image_cache.clear()
             self._tk_image_cache[cache_key] = photo
             return photo
@@ -487,6 +616,7 @@ class GameWindow:
         q_font_size: int = 20,
         sub_text: str = "",
         alive: bool = True,
+        head_only: bool = True,
     ) -> tk.Frame:
         frame = tk.Frame(
             parent,
@@ -498,7 +628,9 @@ class GameWindow:
         )
         frame.pack_propagate(False)
 
-        photo = self._load_portrait_photo(portrait_path, max(12, box_w - 4), max(12, box_h - 4))
+        photo = self._load_portrait_photo(
+            portrait_path, max(12, box_w - 4), max(12, box_h - 4), head_only=head_only
+        )
         if photo is not None:
             lbl = tk.Label(frame, image=photo, bg=bg)
             lbl._photo_ref = photo  # type: ignore[attr-defined]
@@ -533,10 +665,35 @@ class GameWindow:
             GameWindow._bind_recursive(widget, "<Button-2>", _handler)
 
     @staticmethod
+    def _sync_canvas_scrollregion(canvas: tk.Canvas) -> None:
+        """确保 scrollregion 高度不小于画布可视高度，避免内容居中及无意义上滑"""
+        if not canvas.winfo_exists():
+            return
+        cw = max(1, canvas.winfo_width())
+        ch = max(1, canvas.winfo_height())
+        bbox = canvas.bbox("all")
+        if bbox is None:
+            canvas.configure(scrollregion=(0, 0, cw, ch))
+            canvas.yview_moveto(0.0)
+            return
+        x0, y0, x1, y1 = bbox
+        content_w = max(cw, x1 - min(0, x0))
+        content_h = max(ch, y1 - min(0, y0))
+        canvas.configure(scrollregion=(0, 0, content_w, content_h))
+        if (y1 - y0) <= ch:
+            canvas.yview_moveto(0.0)
+
+    @staticmethod
     def _bind_mousewheel(canvas: tk.Canvas) -> None:
         def _on_wheel(event: tk.Event) -> None:
             if not canvas.winfo_exists():
                 return
+            try:
+                lo, hi = canvas.yview()
+                if lo <= 0.0 and hi >= 1.0:
+                    return
+            except Exception:
+                pass
             delta = getattr(event, "delta", 0)
             if delta:
                 canvas.yview_scroll(
@@ -565,7 +722,212 @@ class GameWindow:
         canvas.bind("<Leave>", _leave)
         canvas.bind("<Destroy>", _leave)
 
-    # ---- 页面 1：战前阵容配置 ----
+    # ---- 设置弹窗（点击设置按钮或按 Esc 打开/关闭） ----
+    def _close_settings_dialog(self) -> None:
+        if self._settings_dialog is not None:
+            try:
+                self._settings_dialog.destroy()
+            except Exception:
+                pass
+            self._settings_dialog = None
+        self.root.focus_set()
+
+    def _toggle_settings_dialog(self) -> None:
+        if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
+            self._close_settings_dialog()
+        else:
+            self._open_settings_dialog()
+
+    def _open_settings_dialog(self) -> None:
+        if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
+            self._settings_dialog.lift()
+            self._settings_dialog.focus_set()
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("设置 [Esc 关闭]")
+        dlg.configure(bg=BG_PANEL)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        self._settings_dialog = dlg
+
+        dlg.bind("<Escape>", lambda _e: self._close_settings_dialog())
+        dlg.protocol("WM_DELETE_WINDOW", self._close_settings_dialog)
+
+        in_active_battle = self.engine is not None and not self._battle_finished
+        on_setup = hasattr(self, "setup_settings_lbl") and self.setup_settings_lbl.winfo_exists()
+
+        hdr = tk.Frame(dlg, bg=BG_CARD, padx=18, pady=12)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr, text="⚙ 战斗与操控设置", bg=BG_CARD, fg=ACCENT_GOLD,
+            font=(FONT_NAME, 13, "bold"), anchor="w"
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            hdr, text="[Esc 关闭]", bg=BG_CARD, fg=FG_MUTED,
+            font=(FONT_NAME, 9)
+        ).pack(side=tk.RIGHT)
+
+        body = tk.Frame(dlg, bg=BG_PANEL, padx=20, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        mode_box = tk.Frame(
+            body, bg=BG_CARD, padx=14, pady=12,
+            highlightbackground=BORDER_COLOR, highlightthickness=1
+        )
+        mode_box.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            mode_box,
+            text="操控模式" + ("（战中切换立即生效）" if in_active_battle else ""),
+            bg=BG_CARD, fg=ACCENT_GOLD, font=(FONT_NAME, 10, "bold"), anchor="w"
+        ).pack(fill=tk.X, pady=(0, 6))
+
+        def _on_mode_picked() -> None:
+            if in_active_battle:
+                self._switch_runtime_mode(self.mode_var.get())
+            else:
+                self._update_setup_settings_summary()
+
+        for val, txt in (
+            ("1", "1. 全员手动选技（P1 与 P2 均由手动选技）"),
+            ("2", "2. P1手动 + P2 AI（玩家控制 P1，P2 自动）"),
+            ("3", "3. 全员AI自动推演（双方全自动对战）"),
+        ):
+            rb = tk.Radiobutton(
+                mode_box,
+                text=txt,
+                variable=self.mode_var,
+                value=val,
+                command=_on_mode_picked,
+                bg=BG_CARD,
+                fg=FG_TEXT,
+                selectcolor=BG_DARK,
+                activebackground=BG_CARD,
+                activeforeground=ACCENT_GOLD,
+                font=(FONT_NAME, 10),
+                anchor="w",
+                cursor="hand2",
+            )
+            if self._battle_finished and not on_setup:
+                rb.config(state=tk.DISABLED)
+            rb.pack(fill=tk.X, pady=3)
+
+        misc_box = tk.Frame(
+            body, bg=BG_CARD, padx=14, pady=12,
+            highlightbackground=BORDER_COLOR, highlightthickness=1
+        )
+        misc_box.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            misc_box, text="投掷与音效", bg=BG_CARD, fg=ACCENT_BLUE,
+            font=(FONT_NAME, 10, "bold"), anchor="w"
+        ).pack(fill=tk.X, pady=(0, 6))
+
+        if in_active_battle and self.engine is not None:
+            battle_auto_var = tk.BooleanVar(value=bool(self.engine.auto_roll))
+
+            def _toggle_battle_auto() -> None:
+                if self.engine and not self._battle_finished:
+                    cur_want = bool(battle_auto_var.get())
+                    if cur_want != self.engine.auto_roll:
+                        self._on_toggle_auto()
+                    battle_auto_var.set(bool(self.engine.auto_roll))
+
+            tk.Checkbutton(
+                misc_box,
+                text="开启【自动投掷】[快捷键 A]",
+                variable=battle_auto_var,
+                command=_toggle_battle_auto,
+                bg=BG_CARD,
+                fg=ACCENT_GREEN,
+                selectcolor=BG_DARK,
+                activebackground=BG_CARD,
+                activeforeground=ACCENT_GREEN,
+                font=(FONT_NAME, 10),
+                anchor="w",
+                cursor="hand2",
+            ).pack(fill=tk.X, pady=3)
+        else:
+            tk.Checkbutton(
+                misc_box,
+                text="初始开启【自动投掷】",
+                variable=self.auto_roll_var,
+                command=self._update_setup_settings_summary,
+                bg=BG_CARD,
+                fg=ACCENT_GOLD,
+                selectcolor=BG_DARK,
+                activebackground=BG_CARD,
+                activeforeground=ACCENT_GOLD,
+                font=(FONT_NAME, 10),
+                anchor="w",
+                cursor="hand2",
+            ).pack(fill=tk.X, pady=3)
+
+        bgm_chk = tk.Checkbutton(
+            misc_box,
+            text="启用 BGM 音效" + ("（下场战斗生效）" if not on_setup else ""),
+            variable=self.enable_bgm_var,
+            command=self._update_setup_settings_summary,
+            bg=BG_CARD,
+            fg=ACCENT_PURPLE,
+            selectcolor=BG_DARK,
+            activebackground=BG_CARD,
+            activeforeground=ACCENT_PURPLE,
+            font=(FONT_NAME, 10),
+            anchor="w",
+            cursor="hand2",
+        )
+        if not on_setup:
+            bgm_chk.config(state=tk.DISABLED)
+        bgm_chk.pack(fill=tk.X, pady=3)
+
+        delay_row = tk.Frame(misc_box, bg=BG_CARD)
+        delay_row.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(
+            delay_row, text="自动投掷延迟 (秒):", bg=BG_CARD, fg=FG_MUTED,
+            font=(FONT_NAME, 9)
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Scale(
+            delay_row,
+            from_=0.02,
+            to=0.50,
+            resolution=0.02,
+            orient=tk.HORIZONTAL,
+            variable=self.delay_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            troughcolor=BG_DARK,
+            highlightthickness=0,
+            length=180,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Button(
+            body,
+            text="完成 / 关闭 [Esc]",
+            command=self._close_settings_dialog,
+            bg=ACCENT_GOLD,
+            fg="#111",
+            relief=tk.FLAT,
+            padx=20,
+            pady=8,
+            font=(FONT_NAME, 10, "bold"),
+            cursor="hand2",
+        ).pack(fill=tk.X)
+
+        self._center_toplevel(dlg)
+        dlg.focus_set()
+
+    def _update_setup_settings_summary(self) -> None:
+        if not hasattr(self, "setup_settings_lbl") or not self.setup_settings_lbl.winfo_exists():
+            return
+        m_txt = MODE_LABELS.get(self.mode_var.get(), self.mode_var.get())
+        auto_txt = "开启" if self.auto_roll_var.get() else "关闭"
+        bgm_txt = "开启" if self.enable_bgm_var.get() else "关闭"
+        self.setup_settings_lbl.config(
+            text=f"当前操控: {m_txt}  |  自动投掷: {auto_txt}  |  BGM: {bgm_txt}"
+        )
+
+    # ---- 页面 1：战前阵容配置（KOF 风格纯头像矩阵，无两侧大立绘） ----
     def build_setup_page(self) -> None:
         self._clear_container()
 
@@ -599,162 +961,170 @@ class GameWindow:
         )
         self.setup_hint_lbl.pack(side=tk.LEFT, padx=10)
 
-        body = tk.Frame(self.container, bg=BG_DARK, padx=20, pady=14)
+        body = tk.Frame(self.container, bg=BG_DARK, padx=20, pady=10)
         body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(0, weight=1, uniform="setup_col")
-        body.columnconfigure(1, weight=1, uniform="setup_col")
-        body.columnconfigure(2, weight=1, uniform="setup_col")
-        body.rowconfigure(0, weight=1)
 
-        p1_col = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.SOLID)
-        p1_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        self.p1_header_lbl = tk.Label(
-            p1_col, text="P1 阵营", bg=BG_PANEL, fg=ACCENT_BLUE,
-            font=(FONT_NAME, 12, "bold"), pady=10
-        )
-        self.p1_header_lbl.pack(fill=tk.X)
-        self.p1_content = tk.Frame(p1_col, bg=BG_PANEL)
-        self.p1_content.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        # 中央全宽：KOF 风格头部头像矩阵（固定从顶部开始排列）
+        lib_col = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.SOLID)
+        lib_col.pack(fill=tk.BOTH, expand=True)
 
-        p1_ops = tk.Frame(p1_col, bg=BG_PANEL, pady=8)
-        p1_ops.pack(fill=tk.X, padx=10)
-        self.p1_remove_btn = tk.Button(
-            p1_ops, text="移除选中", command=lambda: self._remove_char("P1"),
-            bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=10, pady=4,
-            font=(FONT_NAME, 9), cursor="hand2"
-        )
-        self.p1_remove_btn.pack(side=tk.LEFT)
-        tk.Button(
-            p1_ops, text="清空", command=lambda: self._clear_team("P1"),
-            bg=BG_INPUT, fg=ACCENT_RED, relief=tk.FLAT, padx=10, pady=4,
-            font=(FONT_NAME, 9), cursor="hand2"
+        lib_hdr = tk.Frame(lib_col, bg=BG_PANEL, pady=6)
+        lib_hdr.pack(fill=tk.X, padx=14)
+        tk.Label(
+            lib_hdr, text="角色选择矩阵 (characters/)", bg=BG_PANEL, fg=ACCENT_GOLD,
+            font=(FONT_NAME, 12, "bold")
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            lib_hdr,
+            text="左键选中 · 双击加 P1（左上角 P1 标志） · 右键加 P2（右上角 P2 标志）",
+            bg=BG_PANEL, fg=FG_MUTED, font=(FONT_NAME, 9)
         ).pack(side=tk.RIGHT)
 
-        lib_col = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.SOLID)
-        lib_col.grid(row=0, column=1, sticky="nsew", padx=8)
-        tk.Label(
-            lib_col, text="角色卡库 (characters/)", bg=BG_PANEL, fg=ACCENT_GOLD,
-            font=(FONT_NAME, 12, "bold"), pady=10
-        ).pack(fill=tk.X)
-
-        lib_scroll_wrap = tk.Frame(lib_col, bg=BG_PANEL)
-        lib_scroll_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-        self.lib_canvas = tk.Canvas(lib_scroll_wrap, bg=BG_CARD, highlightthickness=0)
+        lib_scroll_wrap = tk.Frame(lib_col, bg="#0F1320")
+        lib_scroll_wrap.pack(fill=tk.BOTH, expand=True, padx=14, pady=2)
+        self.lib_canvas = tk.Canvas(lib_scroll_wrap, bg="#0F1320", highlightthickness=0)
         lib_scroll = tk.Scrollbar(lib_scroll_wrap, orient=tk.VERTICAL, command=self.lib_canvas.yview)
-        self.lib_inner = tk.Frame(self.lib_canvas, bg=BG_CARD)
+        self.lib_inner = tk.Frame(self.lib_canvas, bg="#0F1320", padx=8, pady=4)
         self.lib_inner.bind(
             "<Configure>",
-            lambda e: self.lib_canvas.configure(scrollregion=self.lib_canvas.bbox("all")),
+            lambda _e: self._sync_canvas_scrollregion(self.lib_canvas),
         )
         self._lib_win_id = self.lib_canvas.create_window((0, 0), window=self.lib_inner, anchor="nw")
-        self.lib_canvas.bind(
-            "<Configure>",
-            lambda e: self.lib_canvas.itemconfigure(self._lib_win_id, width=e.width),
-        )
+
+        def _on_lib_canvas_configure(e: tk.Event) -> None:
+            self.lib_canvas.itemconfigure(self._lib_win_id, width=e.width)
+            self._relayout_lib_grid(e.width)
+            self._sync_canvas_scrollregion(self.lib_canvas)
+
+        self.lib_canvas.bind("<Configure>", _on_lib_canvas_configure)
         self.lib_canvas.configure(yscrollcommand=lib_scroll.set)
         self.lib_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         lib_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self._bind_mousewheel(self.lib_canvas)
 
-        lib_ops1 = tk.Frame(lib_col, bg=BG_PANEL, pady=6)
-        lib_ops1.pack(fill=tk.X, padx=10)
-        tk.Button(
-            lib_ops1, text="← 加入 P1", command=lambda: self._add_char("P1"),
-            bg=ACCENT_BLUE, fg="#FFF", relief=tk.FLAT, padx=12, pady=6,
-            font=(FONT_NAME, 10, "bold"), cursor="hand2"
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        tk.Button(
-            lib_ops1, text="加入 P2 →", command=lambda: self._add_char("P2"),
-            bg=ACCENT_RED, fg="#FFF", relief=tk.FLAT, padx=12, pady=6,
-            font=(FONT_NAME, 10, "bold"), cursor="hand2"
-        ).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(4, 0))
+        # 矩阵底部操作条
+        lib_ctrl = tk.Frame(lib_col, bg=BG_PANEL, pady=8)
+        lib_ctrl.pack(fill=tk.X, padx=14)
 
-        lib_ops2 = tk.Frame(lib_col, bg=BG_PANEL, pady=6)
-        lib_ops2.pack(fill=tk.X, padx=10, pady=(0, 4))
+        self.lib_selected_lbl = tk.Label(
+            lib_ctrl, text="当前选中: 无", bg=BG_CARD, fg=FG_TEXT,
+            font=(FONT_NAME, 10, "bold"), padx=12, pady=6, anchor="w"
+        )
+        self.lib_selected_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+
         tk.Button(
-            lib_ops2, text="刷新目录", command=self._refresh_library,
-            bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=10, pady=4,
+            lib_ctrl, text="← 加入 P1", command=lambda: self._add_char("P1"),
+            bg=ACCENT_BLUE, fg="#FFF", relief=tk.FLAT, padx=16, pady=6,
+            font=(FONT_NAME, 10, "bold"), cursor="hand2"
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            lib_ctrl, text="加入 P2 →", command=lambda: self._add_char("P2"),
+            bg=ACCENT_RED, fg="#FFF", relief=tk.FLAT, padx=16, pady=6,
+            font=(FONT_NAME, 10, "bold"), cursor="hand2"
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Button(
+            lib_ctrl, text="刷新目录", command=self._refresh_library,
+            bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=12, pady=6,
+            font=(FONT_NAME, 9), cursor="hand2"
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            lib_ctrl, text="浏览外部 .py...", command=self._browse_external,
+            bg=BG_INPUT, fg=ACCENT_GOLD, relief=tk.FLAT, padx=12, pady=6,
             font=(FONT_NAME, 9), cursor="hand2"
         ).pack(side=tk.LEFT)
-        tk.Button(
-            lib_ops2, text="浏览外部 .py...", command=self._browse_external,
-            bg=BG_INPUT, fg=ACCENT_GOLD, relief=tk.FLAT, padx=10, pady=4,
-            font=(FONT_NAME, 9), cursor="hand2"
-        ).pack(side=tk.RIGHT)
 
-        p2_col = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.SOLID)
-        p2_col.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
-        self.p2_header_lbl = tk.Label(
-            p2_col, text="P2 阵营", bg=BG_PANEL, fg=ACCENT_RED,
-            font=(FONT_NAME, 12, "bold"), pady=10
+        # 紧凑已选阵营条（无大立绘，仅展示小头像与移除/清空）
+        teams_bar = tk.Frame(body, bg=BG_DARK)
+        teams_bar.pack(fill=tk.X, pady=(10, 0))
+        teams_bar.columnconfigure(0, weight=1, uniform="team_strip")
+        teams_bar.columnconfigure(1, weight=0)
+        teams_bar.columnconfigure(2, weight=1, uniform="team_strip")
+
+        p1_strip = tk.Frame(
+            teams_bar, bg=BG_PANEL, padx=10, pady=8,
+            highlightbackground=ACCENT_BLUE, highlightthickness=1
         )
-        self.p2_header_lbl.pack(fill=tk.X)
-        self.p2_content = tk.Frame(p2_col, bg=BG_PANEL)
-        self.p2_content.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-
-        p2_ops = tk.Frame(p2_col, bg=BG_PANEL, pady=8)
-        p2_ops.pack(fill=tk.X, padx=10)
-        self.p2_remove_btn = tk.Button(
-            p2_ops, text="移除选中", command=lambda: self._remove_char("P2"),
-            bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=10, pady=4,
-            font=(FONT_NAME, 9), cursor="hand2"
+        p1_strip.grid(row=0, column=0, sticky="nsew")
+        p1_top = tk.Frame(p1_strip, bg=BG_PANEL)
+        p1_top.pack(fill=tk.X)
+        self.p1_strip_title = tk.Label(
+            p1_top, text="P1 已选", bg=BG_PANEL, fg=ACCENT_BLUE,
+            font=(FONT_NAME, 10, "bold")
         )
-        self.p2_remove_btn.pack(side=tk.LEFT)
+        self.p1_strip_title.pack(side=tk.LEFT)
         tk.Button(
-            p2_ops, text="清空", command=lambda: self._clear_team("P2"),
-            bg=BG_INPUT, fg=ACCENT_RED, relief=tk.FLAT, padx=10, pady=4,
-            font=(FONT_NAME, 9), cursor="hand2"
+            p1_top, text="清空", command=lambda: self._clear_team("P1"),
+            bg=BG_INPUT, fg=ACCENT_RED, relief=tk.FLAT, padx=8, pady=1,
+            font=(FONT_NAME, 8, "bold"), cursor="hand2"
         ).pack(side=tk.RIGHT)
+        self.p1_strip_inner = tk.Frame(p1_strip, bg=BG_PANEL)
+        self.p1_strip_inner.pack(fill=tk.X, pady=(6, 0))
 
-        footer = tk.Frame(self.container, bg=BG_PANEL, padx=22, pady=14)
+        tk.Label(
+            teams_bar, text="VS", bg=BG_DARK, fg=ACCENT_GOLD,
+            font=(FONT_NAME, 14, "bold"), padx=12
+        ).grid(row=0, column=1)
+
+        p2_strip = tk.Frame(
+            teams_bar, bg=BG_PANEL, padx=10, pady=8,
+            highlightbackground=ACCENT_RED, highlightthickness=1
+        )
+        p2_strip.grid(row=0, column=2, sticky="nsew")
+        p2_top = tk.Frame(p2_strip, bg=BG_PANEL)
+        p2_top.pack(fill=tk.X)
+        self.p2_strip_title = tk.Label(
+            p2_top, text="P2 已选", bg=BG_PANEL, fg=ACCENT_RED,
+            font=(FONT_NAME, 10, "bold")
+        )
+        self.p2_strip_title.pack(side=tk.LEFT)
+        tk.Button(
+            p2_top, text="清空", command=lambda: self._clear_team("P2"),
+            bg=BG_INPUT, fg=ACCENT_RED, relief=tk.FLAT, padx=8, pady=1,
+            font=(FONT_NAME, 8, "bold"), cursor="hand2"
+        ).pack(side=tk.RIGHT)
+        self.p2_strip_inner = tk.Frame(p2_strip, bg=BG_PANEL)
+        self.p2_strip_inner.pack(fill=tk.X, pady=(6, 0))
+
+        # 底部栏：隐藏操控模式至【⚙ 设置 [Esc]】弹窗
+        footer = tk.Frame(self.container, bg=BG_PANEL, padx=22, pady=12)
         footer.pack(fill=tk.X)
 
-        opts = tk.Frame(footer, bg=BG_PANEL)
-        opts.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        left_ctrl = tk.Frame(footer, bg=BG_PANEL)
+        left_ctrl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        tk.Label(opts, text="操控模式:", bg=BG_PANEL, fg=FG_TEXT, font=(FONT_NAME, 10, "bold")).grid(
-            row=0, column=0, sticky="w", padx=(0, 8)
+        tk.Button(
+            left_ctrl,
+            text="⚙ 设置 [Esc]",
+            command=self._open_settings_dialog,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            activebackground=BG_CARD_SELECTED,
+            activeforeground=ACCENT_GOLD,
+            relief=tk.FLAT,
+            padx=16,
+            pady=8,
+            font=(FONT_NAME, 10, "bold"),
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        self.setup_settings_lbl = tk.Label(
+            left_ctrl,
+            text="",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=(FONT_NAME, 9, "bold"),
+            anchor="w",
         )
-        for col, (txt, val) in enumerate(
-            [("1. 全员手动选技", "1"), ("2. P1手动 + P2 AI", "2"), ("3. 全员AI自动推演", "3")],
-            start=1,
-        ):
-            tk.Radiobutton(
-                opts, text=txt, variable=self.mode_var, value=val,
-                bg=BG_PANEL, fg=FG_TEXT, selectcolor=BG_CARD, activebackground=BG_PANEL,
-                activeforeground=ACCENT_GOLD, font=(FONT_NAME, 10)
-            ).grid(row=0, column=col, padx=8, sticky="w")
-
-        tk.Checkbutton(
-            opts, text="初始开启【自动投掷】", variable=self.auto_roll_var,
-            bg=BG_PANEL, fg=ACCENT_GOLD, selectcolor=BG_CARD, activebackground=BG_PANEL,
-            activeforeground=ACCENT_GOLD, font=(FONT_NAME, 10)
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
-
-        tk.Checkbutton(
-            opts, text="启用 BGM 音效", variable=self.enable_bgm_var,
-            bg=BG_PANEL, fg=ACCENT_PURPLE, selectcolor=BG_CARD, activebackground=BG_PANEL,
-            activeforeground=ACCENT_PURPLE, font=(FONT_NAME, 10)
-        ).grid(row=1, column=2, sticky="w", pady=(8, 0), padx=8)
-
-        delay_box = tk.Frame(opts, bg=BG_PANEL)
-        delay_box.grid(row=1, column=3, sticky="w", pady=(8, 0))
-        tk.Label(delay_box, text="投掷延迟:", bg=BG_PANEL, fg=FG_MUTED, font=(FONT_NAME, 9)).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        tk.Scale(
-            delay_box, from_=0.02, to=0.50, resolution=0.02, orient=tk.HORIZONTAL,
-            variable=self.delay_var, bg=BG_PANEL, fg=FG_TEXT, troughcolor=BG_CARD,
-            highlightthickness=0, length=120
-        ).pack(side=tk.LEFT)
+        self.setup_settings_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         tk.Button(
             footer, text="开始战斗 ▶", command=self._on_start_clicked,
-            bg=ACCENT_GOLD, fg="#111", relief=tk.FLAT, padx=30, pady=12,
+            bg=ACCENT_GOLD, fg="#111", relief=tk.FLAT, padx=30, pady=10,
             font=(FONT_NAME, 13, "bold"), cursor="hand2"
         ).pack(side=tk.RIGHT)
 
         self._update_mode_hints()
+        self._update_setup_settings_summary()
         self._refresh_library()
         self._refresh_rosters()
 
@@ -763,23 +1133,11 @@ class GameWindow:
         if hasattr(self, "setup_hint_lbl"):
             self.setup_hint_lbl.config(
                 text=(
-                    "1v1 模式：双击加入 P1，选定后立绘替换阵营区；右键立绘快速移除"
+                    "1v1 模式：双击头像选为 P1，右键头像选为 P2；左上/右上角标显示队伍归属"
                     if is_1v1
-                    else "多人模式：可自由添加多名角色（如 2v3）；右键已选角色卡片快速移除"
+                    else "多人模式：可连续添加多名角色（如 2v3）；点击下方角色芯片可移除"
                 )
             )
-        if hasattr(self, "p1_header_lbl"):
-            self.p1_header_lbl.config(
-                text="P1 出战角色（单人 1v1）" if is_1v1 else "P1 阵营（玩家默认队 · 右键移除）"
-            )
-        if hasattr(self, "p2_header_lbl"):
-            self.p2_header_lbl.config(
-                text="P2 出战角色（单人 1v1）" if is_1v1 else "P2 阵营（敌方/对手 · 右键移除）"
-            )
-        if hasattr(self, "p1_remove_btn") and hasattr(self, "p2_remove_btn"):
-            txt = "移除角色" if is_1v1 else "移除选中"
-            self.p1_remove_btn.config(text=txt)
-            self.p2_remove_btn.config(text=txt)
 
     def _on_battle_size_mode_changed(self) -> None:
         if self.battle_size_mode_var.get() == "1v1":
@@ -793,7 +1151,7 @@ class GameWindow:
         self._refresh_rosters()
 
     def _resolve_character_meta(self, path: Path, force_reload: bool = False) -> Dict[str, Any]:
-        resolved = path.resolve()
+        resolved = self._safe_resolve(path)
         try:
             mtime = resolved.stat().st_mtime
         except OSError:
@@ -824,13 +1182,14 @@ class GameWindow:
         self._tk_image_cache.clear()
         dir_entries = load_characters_from_dir(self.char_dir)
         entries: List[Tuple[Path, bool]] = [(p, False) for p, _ in dir_entries]
-        seen_resolved = {p.resolve() for p, _ in entries}
+        seen_resolved = {self._safe_resolve(p) for p, _ in entries}
 
         kept_external: List[Path] = []
         for ext_p in self.external_files:
-            if ext_p.exists() and ext_p.is_file() and ext_p.resolve() not in seen_resolved:
+            rp = self._safe_resolve(ext_p)
+            if ext_p.exists() and ext_p.is_file() and rp not in seen_resolved:
                 entries.append((ext_p, True))
-                seen_resolved.add(ext_p.resolve())
+                seen_resolved.add(rp)
                 kept_external.append(ext_p)
         self.external_files = kept_external
 
@@ -846,11 +1205,12 @@ class GameWindow:
         self.available_files = []
         for w in self.lib_inner.winfo_children():
             w.destroy()
-        self._lib_card_widgets.clear()
+        self._lib_tile_widgets.clear()
+        self._lib_grid_cols = 0
 
         for idx, (p, meta, is_ext) in enumerate(resolved_entries):
             if not meta["ok"]:
-                disp = f"{p.name} [无效角色卡]"
+                disp = f"{p.name} [无效]"
             else:
                 disp = meta["name"]
                 if name_counts.get(meta["name"], 0) > 1:
@@ -859,234 +1219,355 @@ class GameWindow:
                     disp = f"{disp} [外部]"
             self.available_files.append((p, disp))
 
-            card = tk.Frame(
-                self.lib_inner, bg=BG_CARD_ALT, bd=1, relief=tk.SOLID,
-                padx=8, pady=6, cursor="hand2",
+            tile = tk.Frame(self.lib_inner, bg="#0F1320", cursor="hand2")
+            av_canvas = tk.Canvas(
+                tile,
+                width=GRID_AVATAR_SIZE,
+                height=GRID_AVATAR_SIZE,
+                bg="#151822",
+                highlightthickness=0,
+                bd=0,
+                cursor="hand2",
             )
-            card.pack(fill=tk.X, padx=6, pady=4)
+            av_canvas.pack()
 
-            p_box = self._make_portrait_widget(
-                card, meta["portrait_path"], box_w=46, box_h=58, bg="#151822", q_font_size=18,
+            photo = self._load_portrait_photo(
+                meta["portrait_path"],
+                GRID_AVATAR_SIZE - 8,
+                GRID_AVATAR_SIZE - 8,
+                head_only=True,
             )
-            p_box.pack(side=tk.LEFT, padx=(0, 10))
+            av_canvas._photo_ref = photo  # type: ignore[attr-defined]
+            if photo is not None:
+                av_canvas.create_image(
+                    GRID_AVATAR_SIZE // 2,
+                    GRID_AVATAR_SIZE // 2,
+                    image=photo,
+                    anchor="center",
+                    tags=("portrait",),
+                )
+            else:
+                av_canvas.create_text(
+                    GRID_AVATAR_SIZE // 2,
+                    GRID_AVATAR_SIZE // 2,
+                    text="?" if meta["ok"] else "!",
+                    fill=FG_MUTED if meta["ok"] else ACCENT_RED,
+                    font=(FONT_NAME, 26, "bold"),
+                    tags=("portrait",),
+                )
 
-            info = tk.Frame(card, bg=BG_CARD_ALT)
-            info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-            tk.Label(
-                info, text=disp, bg=BG_CARD_ALT,
+            short_name = disp if len(disp) <= 10 else f"{disp[:9]}…"
+            name_lbl = tk.Label(
+                tile,
+                text=short_name,
+                bg="#171B2A",
                 fg=FG_TEXT if meta["ok"] else ACCENT_RED,
-                font=(FONT_NAME, 11, "bold"), anchor="w",
-            ).pack(fill=tk.X)
-            sub_txt = f"HP: {meta['max_hp']}  |  {p.name}" if meta["ok"] else f"加载失败: {p.name}"
-            tk.Label(
-                info, text=sub_txt, bg=BG_CARD_ALT, fg=FG_MUTED,
-                font=(FONT_NAME, 8), anchor="w",
-            ).pack(fill=tk.X, pady=(2, 0))
+                font=(FONT_NAME, 9, "bold"),
+                width=12,
+                pady=2,
+            )
+            name_lbl.pack(fill=tk.X, pady=(1, 0))
 
-            def _on_select(_e: tk.Event, i: int = idx) -> None:
+            def _on_left(_e: tk.Event, i: int = idx) -> None:
                 self._select_library_index(i)
 
             def _on_dbl(_e: tk.Event, i: int = idx) -> None:
                 self._select_library_index(i)
                 self._add_char("P1")
 
-            self._bind_recursive(card, "<Button-1>", _on_select)
-            self._bind_recursive(card, "<Double-Button-1>", _on_dbl)
-            self._lib_card_widgets.append((card, idx))
+            def _on_right(_e: tk.Event, i: int = idx) -> str:
+                self._select_library_index(i)
+                self._add_char("P2")
+                return "break"
+
+            self._bind_recursive(tile, "<Button-1>", _on_left)
+            self._bind_recursive(tile, "<Double-Button-1>", _on_dbl)
+            self._bind_recursive(tile, "<Button-3>", _on_right)
+            if sys.platform == "darwin":
+                self._bind_recursive(tile, "<Button-2>", _on_right)
+
+            self._lib_tile_widgets.append(
+                {
+                    "tile": tile,
+                    "canvas": av_canvas,
+                    "name_lbl": name_lbl,
+                    "idx": idx,
+                    "path": self._safe_resolve(p),
+                    "meta": meta,
+                    "disp": disp,
+                    "file_name": p.name,
+                }
+            )
 
         if self.available_files:
             if self._selected_lib_idx is None or self._selected_lib_idx >= len(self.available_files):
                 self._selected_lib_idx = 0
-            self._update_lib_selection_visuals()
         else:
             self._selected_lib_idx = None
 
-        if hasattr(self, "p1_content") and hasattr(self, "p2_content"):
-            self._refresh_rosters()
+        self._relayout_lib_grid(force=True)
+        self._update_lib_selection_visuals()
+        self._refresh_rosters()
+        self.root.after_idle(lambda: self._sync_canvas_scrollregion(self.lib_canvas))
+
+    def _relayout_lib_grid(self, width: Optional[int] = None, force: bool = False) -> None:
+        if not hasattr(self, "lib_canvas") or not hasattr(self, "lib_inner"):
+            return
+        avail_w = width if (width and width > 1) else self.lib_canvas.winfo_width()
+        if avail_w <= 1:
+            avail_w = 1100
+        tile_step = GRID_AVATAR_SIZE + 16
+        max_cols = max(3, (avail_w - 24) // tile_step)
+        n_items = len(self._lib_tile_widgets)
+        effective_cols = max(1, min(max_cols, n_items)) if n_items > 0 else max_cols
+        if not force and effective_cols == self._lib_grid_cols:
+            return
+        self._lib_grid_cols = effective_cols
+
+        prev_max = self._lib_max_grid_cols_used
+        total_cols_range = max(prev_max, effective_cols + 2, 16)
+        for c in range(total_cols_range):
+            self.lib_inner.columnconfigure(c, weight=0)
+
+        self.lib_inner.columnconfigure(0, weight=1)
+        self.lib_inner.columnconfigure(effective_cols + 1, weight=1)
+        self._lib_max_grid_cols_used = effective_cols + 2
+
+        for item in self._lib_tile_widgets:
+            r, c = divmod(item["idx"], effective_cols)
+            item["tile"].grid(row=r, column=c + 1, padx=6, pady=6, sticky="n")
 
     def _select_library_index(self, idx: int) -> None:
         if 0 <= idx < len(self.available_files):
             self._selected_lib_idx = idx
             self._update_lib_selection_visuals()
 
+    def _draw_tile_overlay(
+        self,
+        canvas: tk.Canvas,
+        p1_count: int,
+        p2_count: int,
+        is_selected: bool,
+        ok: bool,
+    ) -> None:
+        canvas.delete("overlay")
+        w = GRID_AVATAR_SIZE
+        h = GRID_AVATAR_SIZE
+        in_p1 = p1_count > 0
+        in_p2 = p2_count > 0
+
+        if in_p1 and in_p2:
+            mid = w // 2
+            canvas.create_line(1, 1, mid, 1, fill=ACCENT_BLUE, width=3, tags=("overlay",))
+            canvas.create_line(1, 1, 1, h - 2, fill=ACCENT_BLUE, width=3, tags=("overlay",))
+            canvas.create_line(1, h - 2, mid, h - 2, fill=ACCENT_BLUE, width=3, tags=("overlay",))
+
+            canvas.create_line(mid, 1, w - 2, 1, fill=ACCENT_RED, width=3, tags=("overlay",))
+            canvas.create_line(w - 2, 1, w - 2, h - 2, fill=ACCENT_RED, width=3, tags=("overlay",))
+            canvas.create_line(mid, h - 2, w - 2, h - 2, fill=ACCENT_RED, width=3, tags=("overlay",))
+        elif in_p1:
+            canvas.create_rectangle(
+                1, 1, w - 2, h - 2, outline=ACCENT_BLUE, width=3, tags=("overlay",)
+            )
+        elif in_p2:
+            canvas.create_rectangle(
+                1, 1, w - 2, h - 2, outline=ACCENT_RED, width=3, tags=("overlay",)
+            )
+        else:
+            bd_color = ACCENT_GOLD if is_selected else (BORDER_COLOR if ok else ACCENT_RED)
+            canvas.create_rectangle(
+                1, 1, w - 2, h - 2,
+                outline=bd_color,
+                width=3 if is_selected else 1,
+                tags=("overlay",),
+            )
+
+        if is_selected and (in_p1 or in_p2):
+            canvas.create_rectangle(
+                4, 4, w - 5, h - 5,
+                outline=ACCENT_GOLD,
+                width=2,
+                tags=("overlay",),
+            )
+
+        # 左上角边框出现 P1 队伍标志
+        if in_p1:
+            txt = "P1" if p1_count == 1 else f"P1×{p1_count}"
+            bw = 28 if p1_count == 1 else 38
+            bh = 18
+            canvas.create_polygon(
+                0, 0, bw, 0, bw - 4, bh, 0, bh,
+                fill=ACCENT_BLUE,
+                outline="#FFFFFF",
+                width=1,
+                tags=("overlay",),
+            )
+            canvas.create_text(
+                (bw - 2) // 2,
+                bh // 2,
+                text=txt,
+                fill="#FFFFFF",
+                font=(FONT_NAME, 8, "bold"),
+                tags=("overlay",),
+            )
+
+        # 右上角边框出现 P2 队伍标志
+        if in_p2:
+            txt = "P2" if p2_count == 1 else f"P2×{p2_count}"
+            bw = 28 if p2_count == 1 else 38
+            bh = 18
+            canvas.create_polygon(
+                w - bw, 0, w, 0, w, bh, w - bw + 4, bh,
+                fill=ACCENT_RED,
+                outline="#FFFFFF",
+                width=1,
+                tags=("overlay",),
+            )
+            canvas.create_text(
+                w - (bw - 2) // 2,
+                bh // 2,
+                text=txt,
+                fill="#FFFFFF",
+                font=(FONT_NAME, 8, "bold"),
+                tags=("overlay",),
+            )
+
     def _update_lib_selection_visuals(self) -> None:
-        for card, idx in self._lib_card_widgets:
-            selected = idx == self._selected_lib_idx
-            bg = BG_CARD_SELECTED if selected else BG_CARD_ALT
-            bd_color = ACCENT_GOLD if selected else BORDER_COLOR
-            card.config(bg=bg, highlightbackground=bd_color, highlightthickness=2 if selected else 1)
-            for child in card.winfo_children():
-                if isinstance(child, tk.Frame) and child.winfo_reqwidth() != 46:
-                    child.config(bg=bg)
-                    for sub in child.winfo_children():
-                        if isinstance(sub, tk.Label):
-                            sub.config(bg=bg)
+        p1_counts: Dict[Path, int] = {}
+        for p in self.p1_paths:
+            rp = self._safe_resolve(p)
+            p1_counts[rp] = p1_counts.get(rp, 0) + 1
+
+        p2_counts: Dict[Path, int] = {}
+        for p in self.p2_paths:
+            rp = self._safe_resolve(p)
+            p2_counts[rp] = p2_counts.get(rp, 0) + 1
+
+        sel_info_txt = "当前选中: 无"
+        sel_info_fg = FG_MUTED
+
+        for item in self._lib_tile_widgets:
+            idx = item["idx"]
+            rp = item["path"]
+            meta = item["meta"]
+            is_sel = idx == self._selected_lib_idx
+            c1 = p1_counts.get(rp, 0)
+            c2 = p2_counts.get(rp, 0)
+
+            self._draw_tile_overlay(item["canvas"], c1, c2, is_sel, meta["ok"])
+
+            lbl: tk.Label = item["name_lbl"]
+            if is_sel:
+                lbl.config(bg="#363D57", fg=ACCENT_GOLD if meta["ok"] else ACCENT_RED)
+            elif c1 > 0 and c2 > 0:
+                lbl.config(bg="#27263D", fg=FG_TEXT)
+            elif c1 > 0:
+                lbl.config(bg="#1B2A44", fg="#A8C8FF")
+            elif c2 > 0:
+                lbl.config(bg="#3D1F28", fg="#FFB4BC")
+            else:
+                lbl.config(bg="#171B2A", fg=FG_TEXT if meta["ok"] else ACCENT_RED)
+
+            if is_sel:
+                if meta["ok"]:
+                    tags = []
+                    if c1 > 0:
+                        tags.append("P1" if c1 == 1 else f"P1×{c1}")
+                    if c2 > 0:
+                        tags.append("P2" if c2 == 1 else f"P2×{c2}")
+                    team_tag = f"  [{' / '.join(tags)}]" if tags else ""
+                    sel_info_txt = (
+                        f"已选中: {item['disp']}  |  HP: {meta['max_hp']}  |  {item['file_name']}{team_tag}"
+                    )
+                    sel_info_fg = ACCENT_GOLD
+                else:
+                    sel_info_txt = f"加载失败: {item['file_name']}（无效角色卡）"
+                    sel_info_fg = ACCENT_RED
+
+        if hasattr(self, "lib_selected_lbl"):
+            self.lib_selected_lbl.config(text=sel_info_txt, fg=sel_info_fg)
 
     def _refresh_rosters(self) -> None:
-        if not hasattr(self, "p1_content") or not hasattr(self, "p2_content"):
-            return
-        if self.battle_size_mode_var.get() == "1v1":
-            self._render_1v1_slot(self.p1_content, "P1", self.p1_paths, ACCENT_BLUE)
-            self._render_1v1_slot(self.p2_content, "P2", self.p2_paths, ACCENT_RED)
-        else:
-            self._render_multi_roster(self.p1_content, "P1", self.p1_paths, ACCENT_BLUE)
-            self._render_multi_roster(self.p2_content, "P2", self.p2_paths, ACCENT_RED)
-
-    def _render_1v1_slot(
-        self, container: tk.Frame, team: str, paths: List[Path], team_color: str
-    ) -> None:
-        for w in container.winfo_children():
-            w.destroy()
-
-        if not paths:
-            empty_card = tk.Frame(
-                container, bg=BG_CARD, bd=1, relief=tk.SOLID,
-                highlightbackground=BORDER_COLOR, highlightthickness=1,
+        if hasattr(self, "p1_strip_inner") and hasattr(self, "p2_strip_inner"):
+            self._render_team_strip(
+                self.p1_strip_title, self.p1_strip_inner, "P1", self.p1_paths, ACCENT_BLUE
             )
-            empty_card.pack(fill=tk.BOTH, expand=True)
-            center = tk.Frame(empty_card, bg=BG_CARD)
-            center.place(relx=0.5, rely=0.5, anchor="center")
-            self._make_portrait_widget(
-                center, None, box_w=130, box_h=170, bg="#151822",
-                border_color=BORDER_COLOR, q_font_size=44, sub_text="待选立绘",
-            ).pack(pady=(0, 12))
-            tk.Label(
-                center, text=f"尚未选择 {team} 出战角色",
-                bg=BG_CARD, fg=team_color, font=(FONT_NAME, 12, "bold"),
-            ).pack()
-            hint_dir = "← 加入 P1" if team == "P1" else "加入 P2 →"
-            tk.Label(
-                center, text=f"请从中间角色库选择并点击「{hint_dir}」",
-                bg=BG_CARD, fg=FG_MUTED, font=(FONT_NAME, 9),
-            ).pack(pady=(4, 0))
-            return
+            self._render_team_strip(
+                self.p2_strip_title, self.p2_strip_inner, "P2", self.p2_paths, ACCENT_RED
+            )
+        self._update_lib_selection_visuals()
 
-        path = paths[0]
-        meta = self._resolve_character_meta(path)
-        lib_label_map = {p.resolve(): label for p, label in self.available_files}
-        disp_name = lib_label_map.get(path.resolve(), meta["name"])
-
-        showcase = tk.Frame(
-            container, bg=BG_CARD, bd=1, relief=tk.SOLID,
-            highlightbackground=team_color, highlightthickness=2, cursor="hand2",
-        )
-        showcase.pack(fill=tk.BOTH, expand=True)
-
-        stage = tk.Frame(showcase, bg="#151822")
-        stage.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
-        stage.pack_propagate(False)
-
-        portrait_lbl = tk.Label(stage, bg="#151822")
-        portrait_lbl.place(relx=0.5, rely=0.5, anchor="center")
-        last_size: List[int] = [0, 0]
-
-        def _render_scaled(w: int, h: int) -> None:
-            if not stage.winfo_exists() or not portrait_lbl.winfo_exists():
-                return
-            photo = self._load_portrait_photo(meta["portrait_path"], max(80, w - 12), max(100, h - 12))
-            if photo is not None:
-                portrait_lbl.config(image=photo, text="", bg="#151822")
-                portrait_lbl._photo_ref = photo  # type: ignore[attr-defined]
-            else:
-                portrait_lbl.config(
-                    image="", text="?\n\n暂无立绘", fg=FG_MUTED, bg="#151822",
-                    font=(FONT_NAME, 28, "bold"), justify=tk.CENTER,
-                )
-                portrait_lbl._photo_ref = None  # type: ignore[attr-defined]
-
-        def _on_stage_configure(event: tk.Event) -> None:
-            if abs(event.width - last_size[0]) > 6 or abs(event.height - last_size[1]) > 6:
-                last_size[0], last_size[1] = event.width, event.height
-                _render_scaled(event.width, event.height)
-
-        stage.bind("<Configure>", _on_stage_configure)
-        _render_scaled(260, 320)
-
-        info_bar = tk.Frame(showcase, bg=BG_CARD_ALT, padx=12, pady=8)
-        info_bar.pack(fill=tk.X, padx=10, pady=(0, 10))
-        tk.Label(
-            info_bar, text=disp_name, bg=BG_CARD_ALT, fg=ACCENT_GOLD,
-            font=(FONT_NAME, 13, "bold"), anchor="w",
-        ).pack(side=tk.LEFT)
-        tk.Label(
-            info_bar, text=f"HP: {meta['max_hp']}  |  右键快速移除",
-            bg=BG_CARD_ALT, fg=FG_MUTED, font=(FONT_NAME, 9), anchor="e",
-        ).pack(side=tk.RIGHT)
-
-        self._bind_right_click(showcase, lambda t=team: self._remove_char_at(t, 0))
-
-    def _render_multi_roster(
-        self, container: tk.Frame, team: str, paths: List[Path], team_color: str
+    def _render_team_strip(
+        self,
+        title_lbl: tk.Label,
+        container: tk.Frame,
+        team: str,
+        paths: List[Path],
+        team_color: str,
     ) -> None:
+        is_1v1 = self.battle_size_mode_var.get() == "1v1"
+        count_txt = f"（{len(paths)}人）" if paths else "（未选）"
+        title_lbl.config(text=f"{team} 阵营 {count_txt}")
+
         for w in container.winfo_children():
             w.destroy()
 
-        canvas = tk.Canvas(container, bg=BG_CARD, highlightthickness=0)
-        scroll = tk.Scrollbar(container, orient=tk.VERTICAL, command=canvas.yview)
-        inner = tk.Frame(canvas, bg=BG_CARD)
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self._bind_mousewheel(canvas)
-
         if not paths:
+            hint = "双击头像或点击「← 加入 P1」" if team == "P1" else "右键头像或点击「加入 P2 →」"
             tk.Label(
-                inner, text=f"暂无 {team} 角色\n请从中间角色卡库添加",
-                bg=BG_CARD, fg=FG_MUTED, font=(FONT_NAME, 10), pady=40,
+                container, text=f"尚未选择角色（{hint}）",
+                bg=BG_PANEL, fg=FG_MUTED, font=(FONT_NAME, 9), pady=6, anchor="w"
             ).pack(fill=tk.X)
             return
 
-        lib_label_map = {p.resolve(): label for p, label in self.available_files}
-        selected_idx = self._selected_p1_idx if team == "P1" else self._selected_p2_idx
-        if selected_idx is not None and selected_idx >= len(paths):
-            selected_idx = len(paths) - 1 if paths else None
-            if team == "P1":
-                self._selected_p1_idx = selected_idx
-            else:
-                self._selected_p2_idx = selected_idx
+        lib_label_map = {self._safe_resolve(p): label for p, label in self.available_files}
+        chips_per_row = 3
+        row_frame: Optional[tk.Frame] = None
 
         for idx, path in enumerate(paths):
-            meta = self._resolve_character_meta(path)
-            disp_name = lib_label_map.get(path.resolve(), meta["name"])
-            is_sel = idx == selected_idx
-            card_bg = BG_CARD_SELECTED if is_sel else BG_CARD_ALT
-            bd_color = team_color if is_sel else BORDER_COLOR
+            if idx % chips_per_row == 0:
+                row_frame = tk.Frame(container, bg=BG_PANEL)
+                row_frame.pack(fill=tk.X, pady=2)
+            assert row_frame is not None
 
-            card = tk.Frame(
-                inner, bg=card_bg, bd=1, relief=tk.SOLID,
-                highlightbackground=bd_color, highlightthickness=2 if is_sel else 1,
-                padx=8, pady=6, cursor="hand2",
+            meta = self._resolve_character_meta(path)
+            disp_name = lib_label_map.get(self._safe_resolve(path), meta["name"])
+            short_name = disp_name if len(disp_name) <= 10 else f"{disp_name[:9]}…"
+
+            chip = tk.Frame(
+                row_frame, bg=BG_CARD_ALT, bd=1, relief=tk.SOLID,
+                highlightbackground=team_color, highlightthickness=1,
+                padx=6, pady=4, cursor="hand2",
             )
-            card.pack(fill=tk.X, padx=6, pady=4)
+            chip.pack(side=tk.LEFT, padx=(0, 6))
 
             self._make_portrait_widget(
-                card, meta["portrait_path"], box_w=46, box_h=58, bg="#151822", q_font_size=18,
-            ).pack(side=tk.LEFT, padx=(0, 10))
+                chip,
+                meta["portrait_path"],
+                box_w=32,
+                box_h=32,
+                bg="#151822",
+                border_color=team_color,
+                q_font_size=13,
+                head_only=True,
+            ).pack(side=tk.LEFT, padx=(0, 6))
 
-            info = tk.Frame(card, bg=card_bg)
-            info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            prefix = "" if is_1v1 else f"{idx + 1}."
             tk.Label(
-                info, text=f"{idx + 1}. {disp_name}", bg=card_bg,
-                fg=team_color if meta["ok"] else ACCENT_RED,
-                font=(FONT_NAME, 11, "bold"), anchor="w",
-            ).pack(fill=tk.X)
-            tk.Label(
-                info, text=f"HP: {meta['max_hp']}  |  右键移除",
-                bg=card_bg, fg=FG_MUTED, font=(FONT_NAME, 8), anchor="w",
-            ).pack(fill=tk.X, pady=(2, 0))
+                chip,
+                text=f"{prefix}{short_name}",
+                bg=BG_CARD_ALT,
+                fg=FG_TEXT if meta["ok"] else ACCENT_RED,
+                font=(FONT_NAME, 9, "bold"),
+            ).pack(side=tk.LEFT, padx=(0, 6))
 
-            def _on_left(_e: tk.Event, t: str = team, i: int = idx) -> None:
-                if t == "P1":
-                    self._selected_p1_idx = i
-                else:
-                    self._selected_p2_idx = i
-                self._refresh_rosters()
-
-            self._bind_recursive(card, "<Button-1>", _on_left)
-            self._bind_right_click(card, lambda t=team, i=idx: self._remove_char_at(t, i))
+            rm_btn = tk.Label(
+                chip, text="✕", bg=BG_CARD_ALT, fg=FG_MUTED,
+                font=(FONT_NAME, 9, "bold"), padx=3, cursor="hand2"
+            )
+            rm_btn.pack(side=tk.RIGHT)
+            rm_btn.bind("<Button-1>", lambda _e, t=team, i=idx: self._remove_char_at(t, i))
+            self._bind_right_click(chip, lambda t=team, i=idx: self._remove_char_at(t, i))
 
     def _add_char(self, team: str) -> None:
         if self._selected_lib_idx is None or not (0 <= self._selected_lib_idx < len(self.available_files)):
@@ -1122,10 +1603,10 @@ class GameWindow:
         if not fpath:
             return
         p = Path(fpath)
-        resolved = p.resolve()
+        resolved = self._safe_resolve(p)
 
         for idx, (existing_p, _) in enumerate(self.available_files):
-            if existing_p.resolve() == resolved:
+            if self._safe_resolve(existing_p) == resolved:
                 self._select_library_index(idx)
                 return
 
@@ -1134,12 +1615,12 @@ class GameWindow:
             messagebox.showerror("加载失败", f"所选文件不是有效的角色卡：\n{p}")
             return
 
-        if resolved not in {ep.resolve() for ep in self.external_files}:
+        if resolved not in {self._safe_resolve(ep) for ep in self.external_files}:
             self.external_files.append(p)
         self._refresh_library()
 
         for idx, (existing_p, _) in enumerate(self.available_files):
-            if existing_p.resolve() == resolved:
+            if self._safe_resolve(existing_p) == resolved:
                 self._select_library_index(idx)
                 break
 
@@ -1186,7 +1667,7 @@ class GameWindow:
                 for idx, path in enumerate(paths, start=1):
                     char = load_character_from_file(path, team=team, search_dir=self.char_dir)
                     char.char_id = f"{char.char_id}_{team}_{idx}"
-                    char.custom_state["_source_path"] = str(path.resolve())
+                    char.custom_state["_source_path"] = str(self._safe_resolve(path))
                     name_counts[char.name] = name_counts.get(char.name, 0) + 1
                     roster.append(char)
 
@@ -1231,7 +1712,6 @@ class GameWindow:
             font=(FONT_NAME, 9, "bold"), cursor="hand2", takefocus=0
         ).pack(side=tk.RIGHT)
 
-        # 战中控制条：暂停、自动投掷、即时切换 AI / 手动接管
         ctrl_bar = tk.Frame(
             self.container, bg="#151822", padx=16, pady=6,
             highlightbackground=BORDER_COLOR, highlightthickness=1
@@ -1252,21 +1732,18 @@ class GameWindow:
         )
         self.auto_btn.pack(side=tk.LEFT, padx=(0, 12))
 
-        tk.Label(
-            ctrl_bar, text="|  战中操控:", bg="#151822", fg=FG_MUTED,
-            font=(FONT_NAME, 9, "bold")
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.settings_btn = tk.Button(
+            ctrl_bar, text="⚙ 设置 [Esc]", command=self._open_settings_dialog,
+            bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=12, pady=4,
+            font=(FONT_NAME, 9, "bold"), cursor="hand2", takefocus=0
+        )
+        self.settings_btn.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.mode_buttons = {}
-        for m_val, m_txt in (("1", "1.全员手动"), ("2", "2.P1手动+P2 AI"), ("3", "3.全员AI")):
-            m_btn = tk.Button(
-                ctrl_bar, text=m_txt,
-                command=lambda mv=m_val: self._switch_runtime_mode(mv),
-                bg=BG_INPUT, fg=FG_TEXT, relief=tk.FLAT, padx=10, pady=4,
-                font=(FONT_NAME, 9, "bold"), cursor="hand2", takefocus=0
-            )
-            m_btn.pack(side=tk.LEFT, padx=3)
-            self.mode_buttons[m_val] = m_btn
+        self.battle_mode_lbl = tk.Label(
+            ctrl_bar, text="", bg="#151822", fg=ACCENT_BLUE,
+            font=(FONT_NAME, 9, "bold")
+        )
+        self.battle_mode_lbl.pack(side=tk.LEFT, padx=4)
 
         self.takeover_btn = tk.Button(
             ctrl_bar, text="▶ 接管P1手动", command=self._on_takeover_manual,
@@ -1360,13 +1837,15 @@ class GameWindow:
         self.dock_inner = tk.Frame(self.dock_canvas, bg=BG_PANEL)
         self.dock_inner.bind(
             "<Configure>",
-            lambda e: self.dock_canvas.configure(scrollregion=self.dock_canvas.bbox("all")),
+            lambda _e: self._sync_canvas_scrollregion(self.dock_canvas),
         )
         self._dock_win_id = self.dock_canvas.create_window((0, 0), window=self.dock_inner, anchor="nw")
-        self.dock_canvas.bind(
-            "<Configure>",
-            lambda e: self.dock_canvas.itemconfigure(self._dock_win_id, width=e.width),
-        )
+
+        def _on_dock_canvas_configure(e: tk.Event) -> None:
+            self.dock_canvas.itemconfigure(self._dock_win_id, width=e.width)
+            self._sync_canvas_scrollregion(self.dock_canvas)
+
+        self.dock_canvas.bind("<Configure>", _on_dock_canvas_configure)
         self.dock_canvas.configure(yscrollcommand=dock_scroll.set)
         self.dock_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         dock_scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1414,9 +1893,14 @@ class GameWindow:
         canvas = tk.Canvas(frame, bg=BG_PANEL, highlightthickness=0)
         scroll = tk.Scrollbar(frame, orient=tk.VERTICAL, command=canvas.yview)
         inner = tk.Frame(canvas, bg=BG_PANEL)
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        inner.bind("<Configure>", lambda _e: self._sync_canvas_scrollregion(canvas))
         win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _on_cfg(e: tk.Event) -> None:
+            canvas.itemconfigure(win_id, width=e.width)
+            self._sync_canvas_scrollregion(canvas)
+
+        canvas.bind("<Configure>", _on_cfg)
         canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1427,6 +1911,7 @@ class GameWindow:
 
     # ---- 启动后台战斗 ----
     def _start_battle(self, roster: List[Character]) -> None:
+        self._close_settings_dialog()
         self._abort_flag = False
         self._battle_finished = False
         self._paused = False
@@ -1582,21 +2067,22 @@ class GameWindow:
             engine.manual_selector = None
 
     def _update_mode_buttons(self) -> None:
-        if not hasattr(self, "mode_buttons"):
-            return
         cur = self.mode_var.get()
-        for m_val, btn in self.mode_buttons.items():
-            if self._battle_finished:
-                btn.config(state=tk.DISABLED, bg=BG_INPUT, fg=FG_MUTED)
-            elif m_val == cur:
-                active_bg = (
-                    ACCENT_BLUE if m_val == "2" else (ACCENT_GOLD if m_val == "1" else ACCENT_PURPLE)
-                )
-                btn.config(state=tk.NORMAL, bg=active_bg, fg="#111")
-            else:
-                btn.config(state=tk.NORMAL, bg=BG_INPUT, fg=FG_TEXT)
+        if hasattr(self, "battle_mode_lbl") and self.battle_mode_lbl.winfo_exists():
+            label_txt = MODE_LABELS.get(cur, cur)
+            fg = ACCENT_BLUE if cur == "2" else (ACCENT_GOLD if cur == "1" else ACCENT_PURPLE)
+            self.battle_mode_lbl.config(
+                text=f"操控模式: {label_txt}",
+                fg=FG_MUTED if self._battle_finished else fg,
+            )
 
-        if hasattr(self, "takeover_btn"):
+        if hasattr(self, "settings_btn") and self.settings_btn.winfo_exists():
+            self.settings_btn.config(
+                state=tk.DISABLED if self._battle_finished else tk.NORMAL,
+                fg=FG_MUTED if self._battle_finished else FG_TEXT,
+            )
+
+        if hasattr(self, "takeover_btn") and self.takeover_btn.winfo_exists():
             if self._battle_finished:
                 self.takeover_btn.config(
                     state=tk.DISABLED, bg=BG_INPUT, fg=FG_MUTED, text="▶ 接管P1手动"
@@ -1620,8 +2106,6 @@ class GameWindow:
         self.mode_var.set(new_mode)
         self._apply_engine_mode(self.engine, new_mode)
         self._update_mode_buttons()
-
-        mode_names = {"1": "全员手动选技", "2": "P1手动 + P2 AI", "3": "全员AI自动推演"}
 
         if self._pending_action_ctx is not None:
             cur_char: Character = self._pending_action_ctx["char"]
@@ -1647,14 +2131,15 @@ class GameWindow:
                 )
             else:
                 hint = "已交由 AI 自动托管"
-            self._append_log(f"[系统] 操控模式切换：{mode_names.get(new_mode, new_mode)} — {hint}")
+            self._append_log(f"[系统] 操控模式切换：{MODE_LABELS.get(new_mode, new_mode)} — {hint}")
 
         if auto_unpause and self._paused:
             self._set_paused(False)
         elif self._paused and new_mode in ("1", "2") and not auto_unpause:
             self._append_log("[系统] 当前处于暂停状态，按 [Space] 或点击【继续】即可进入手动操作。")
 
-        self.root.focus_set()
+        if self._settings_dialog is None:
+            self.root.focus_set()
 
     def _on_takeover_manual(self) -> None:
         if not self.engine or self._battle_finished:
@@ -1900,9 +2385,9 @@ class GameWindow:
             )
             p_path = self._find_portrait_path(c, source_file=Path(src_str) if src_str else None)
             self._make_portrait_widget(
-                body_row, p_path, box_w=58, box_h=74, bg="#151822",
+                body_row, p_path, box_w=64, box_h=64, bg="#151822",
                 border_color=team_color if c.alive else BORDER_COLOR,
-                q_font_size=22, alive=c.alive,
+                q_font_size=22, alive=c.alive, head_only=True,
             ).pack(side=tk.LEFT, padx=(0, 10), anchor="n")
 
             info_col = tk.Frame(body_row, bg=bg)
@@ -2113,7 +2598,8 @@ class GameWindow:
         if state and self._waiting_coin:
             self._waiting_coin = False
             self._coin_event.set()
-        self.root.focus_set()
+        if self._settings_dialog is None:
+            self.root.focus_set()
 
     def _update_auto_btn(self, enabled: bool) -> None:
         if not hasattr(self, "auto_btn"):
@@ -2163,10 +2649,20 @@ class GameWindow:
         else:
             self.pause_btn.config(text="暂停 [Space]", state=tk.NORMAL, bg=BG_INPUT, fg=FG_TEXT)
 
+    def _on_esc_key(self, event: tk.Event) -> Optional[str]:
+        if self._inspect_dialog is not None and self._inspect_dialog.winfo_exists():
+            self._close_inspect_dialog()
+            return "break"
+        if self._active_dialog is not None and self._active_dialog.winfo_exists():
+            return None
+        self._toggle_settings_dialog()
+        return "break"
+
     def _on_space_key(self, event: tk.Event) -> Optional[str]:
         if (
             self._active_dialog is not None
             or self._inspect_dialog is not None
+            or self._settings_dialog is not None
             or isinstance(event.widget, tk.Entry)
         ):
             return None
@@ -2187,6 +2683,7 @@ class GameWindow:
         if (
             self._active_dialog is not None
             or self._inspect_dialog is not None
+            or self._settings_dialog is not None
             or isinstance(event.widget, tk.Entry)
         ):
             return None
@@ -2204,6 +2701,7 @@ class GameWindow:
         if (
             self._active_dialog is not None
             or self._inspect_dialog is not None
+            or self._settings_dialog is not None
             or isinstance(event.widget, tk.Entry)
         ):
             return
@@ -2890,9 +3388,14 @@ class GameWindow:
         canvas = tk.Canvas(wrap, bg=BG_PANEL, highlightthickness=0)
         scroll = tk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
         inner = tk.Frame(canvas, bg=BG_PANEL)
-        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        inner.bind("<Configure>", lambda _e: self._sync_canvas_scrollregion(canvas))
         win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _on_detail_cfg(e: tk.Event) -> None:
+            canvas.itemconfigure(win_id, width=e.width)
+            self._sync_canvas_scrollregion(canvas)
+
+        canvas.bind("<Configure>", _on_detail_cfg)
         canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -2900,6 +3403,12 @@ class GameWindow:
         def _on_wheel(event: tk.Event) -> None:
             if not canvas.winfo_exists():
                 return
+            try:
+                lo, hi = canvas.yview()
+                if lo <= 0.0 and hi >= 1.0:
+                    return
+            except Exception:
+                pass
             delta = getattr(event, "delta", 0)
             if delta:
                 canvas.yview_scroll(
@@ -3168,6 +3677,7 @@ class GameWindow:
         self._clash_start_event.set()
         self._input_event.set()
         self._close_inspect_dialog()
+        self._close_settings_dialog()
         if self._active_dialog is not None:
             try:
                 self._active_dialog.destroy()
