@@ -89,15 +89,70 @@ class CombatEngine:
         return self.auto_roll
 
     def add_character(self, char: Character) -> None:
+        char.action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+        char.is_neutral = bool(getattr(char, "is_neutral", False))
+        if char.is_neutral:
+            char.team = "中立"
         self.characters.append(char)
         for p in char.passives:
             p.on_register(self, char)
         for tr in getattr(char, "bgm_tracks", []):
             self.bgm.register_track(tr, owner=char)
 
+    def set_action_slots(
+        self,
+        char: Character,
+        slots: int,
+        cancel_excess_selections: bool = False,
+        exclude_action: Optional[Action] = None,
+    ) -> int:
+        new_slots = max(1, floor_val(slots))
+        old_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+        char.action_slots = new_slots
+        if cancel_excess_selections and new_slots < old_slots:
+            for act in self.current_turn_selections:
+                if (
+                    act is not exclude_action
+                    and act.actor is char
+                    and not act.cancelled
+                    and act.extra.get("_slot_idx", 0) >= new_slots
+                ):
+                    act.cancelled = True
+        return new_slots
+
     # ------------------------------------------------------------------
-    # 查询辅助
+    # 查询与敌我/阵营判定辅助
     # ------------------------------------------------------------------
+    @staticmethod
+    def is_enemy(actor: Character, other: Character) -> bool:
+        if actor is other:
+            return False
+        if getattr(actor, "is_neutral", False) or getattr(other, "is_neutral", False):
+            return True
+        return actor.team != other.team
+
+    @staticmethod
+    def is_ally(
+        actor: Character, other: Character, include_self: bool = True
+    ) -> bool:
+        if actor is other:
+            return include_self
+        if getattr(actor, "is_neutral", False) or getattr(other, "is_neutral", False):
+            return False
+        return actor.team == other.team
+
+    @staticmethod
+    def get_faction_key(char: Character) -> str:
+        if getattr(char, "is_neutral", False):
+            return f"NEUTRAL:{id(char)}"
+        return char.team
+
+    @staticmethod
+    def get_faction_display_name(char: Character) -> str:
+        if getattr(char, "is_neutral", False):
+            return f"中立({char.name})"
+        return char.team
+
     def get_living_characters(self, team: Optional[str] = None) -> List[Character]:
         return [
             c
@@ -106,29 +161,38 @@ class CombatEngine:
         ]
 
     def get_enemies(self, char: Character) -> List[Character]:
-        return [c for c in self.characters if c.alive and c.team != char.team]
+        return [
+            c
+            for c in self.characters
+            if c.alive and self.is_enemy(char, c)
+        ]
 
     def get_allies(self, char: Character, include_self: bool = True) -> List[Character]:
         return [
             c
             for c in self.characters
-            if c.alive and c.team == char.team and (include_self or c is not char)
+            if c.alive and self.is_ally(char, c, include_self=include_self)
         ]
 
-    def get_teams_alive(self) -> List[str]:
-        seen: List[str] = []
+    def get_living_factions(self) -> List[Tuple[str, str]]:
+        seen: Dict[str, str] = {}
         for c in self.characters:
-            if c.alive and c.team not in seen:
-                seen.append(c.team)
-        return seen
+            if c.alive:
+                fkey = self.get_faction_key(c)
+                if fkey not in seen:
+                    seen[fkey] = self.get_faction_display_name(c)
+        return list(seen.items())
+
+    def get_teams_alive(self) -> List[str]:
+        return [display for _, display in self.get_living_factions()]
 
     def check_victory(self) -> Optional[str]:
-        teams = self.get_teams_alive()
-        if len(teams) == 1:
+        factions = self.get_living_factions()
+        if len(factions) == 1:
             self.game_over = True
-            self.winner_team = teams[0]
+            self.winner_team = factions[0][1]
             return self.winner_team
-        if len(teams) == 0:
+        if len(factions) == 0:
             self.game_over = True
             self.winner_team = "DRAW"
             return "DRAW"
@@ -554,7 +618,10 @@ class CombatEngine:
             or not skill.clashable
             or (skill.is_aoe and not skill.clash_aoe)
             or attacker is target
-            or (not self.allow_ally_clash and attacker.team == target.team)
+            or (
+                not self.allow_ally_clash
+                and self.is_ally(attacker, target, include_self=False)
+            )
             or not self.is_faster_than(attacker, target)
         ):
             return []
@@ -578,6 +645,50 @@ class CombatEngine:
                 result.append(act)
         return result
 
+    def get_clashable_target_actions(
+        self,
+        attacker: Character,
+        skill: Optional[Skill],
+        target: Character,
+        previous_selections: Optional[List[Action]] = None,
+    ) -> List[Action]:
+        """
+        非高速拦截（同速或更慢）时，获取目标已选出且可与当前技能发生拼点的行动槽列表。
+        当目标拥有多个行动槽时，用于让攻击方挑选其中之一进行拼点（含拼点群攻）。
+        """
+        if (
+            skill is None
+            or not skill.clashable
+            or (skill.is_aoe and not skill.clash_aoe)
+            or attacker is target
+            or (
+                not self.allow_ally_clash
+                and self.is_ally(attacker, target, include_self=False)
+            )
+        ):
+            return []
+
+        pool = (
+            self.current_turn_selections
+            if previous_selections is None
+            else previous_selections
+        )
+        result: List[Action] = []
+        for act in pool:
+            if (
+                act.actor is target
+                and not act.cancelled
+                and act.skill is not None
+                and act.clashable
+                and act.skill.clashable
+                and (not act.skill.is_aoe or act.skill.clash_aoe)
+                and act.extra.get("intercepted_by") is None
+                and act.extra.get("clash_reserved_by") is None
+                and (skill.clash_aoe or attacker in act.targets)
+            ):
+                result.append(act)
+        return result
+
     def configure_interception(
         self,
         action: Action,
@@ -593,6 +704,15 @@ class CombatEngine:
                 skip_ids.add(id(s_act))
             action.extra["unopposed_skip_actions"] = skip_ids
 
+    def configure_clash_target(
+        self,
+        action: Action,
+        target_action: Optional[Action],
+    ) -> None:
+        if target_action is not None:
+            action.extra["clash_target_action"] = target_action
+            target_action.extra["clash_reserved_by"] = action
+
     def compute_selection_order(self) -> List[Tuple[Character, int]]:
         speed_map = self.compute_speed_map()
         self._turn_speeds = speed_map
@@ -600,7 +720,8 @@ class CombatEngine:
         living = self.get_living_characters()
         all_slots: List[Tuple[Character, int]] = []
         for c in living:
-            for slot_idx in range(c.action_slots):
+            slots = max(1, floor_val(getattr(c, "action_slots", 1)))
+            for slot_idx in range(slots):
                 all_slots.append((c, slot_idx))
 
         speed_buckets: Dict[int, List[Tuple[Character, int]]] = {}
@@ -612,19 +733,20 @@ class CombatEngine:
         starter = self._tie_turn_starter
         for spd in sorted(speed_buckets.keys()):
             bucket = speed_buckets[spd]
-            teams_in_bucket: Dict[str, List[Tuple[Character, int]]] = {}
+            factions_in_bucket: Dict[str, List[Tuple[Character, int]]] = {}
             for item in bucket:
-                teams_in_bucket.setdefault(item[0].team, []).append(item)
+                fkey = self.get_faction_key(item[0])
+                factions_in_bucket.setdefault(fkey, []).append(item)
 
-            team_names = list(teams_in_bucket.keys())
-            if starter in team_names:
-                team_names.remove(starter)
-                team_names.insert(0, starter)
+            faction_keys = list(factions_in_bucket.keys())
+            if starter in faction_keys:
+                faction_keys.remove(starter)
+                faction_keys.insert(0, starter)
 
-            while any(teams_in_bucket[t] for t in team_names):
-                for t in team_names:
-                    if teams_in_bucket[t]:
-                        ordered.append(teams_in_bucket[t].pop(0))
+            while any(factions_in_bucket[fk] for fk in faction_keys):
+                for fk in faction_keys:
+                    if factions_in_bucket[fk]:
+                        ordered.append(factions_in_bucket[fk].pop(0))
 
         ctx = self.events.emit(
             EventType.SELECTION_ORDER, self, order=ordered, tie_starter=starter
@@ -666,7 +788,12 @@ class CombatEngine:
                 )
                 preferred = sorted(
                     interceptables,
-                    key=lambda a: 0 if (char in a.targets or any(t.team == char.team for t in a.targets)) else 1,
+                    key=lambda a: 0
+                    if (
+                        char in a.targets
+                        or any(self.is_ally(char, t, include_self=True) for t in a.targets)
+                    )
+                    else 1,
                 )
                 cand = preferred[0]
                 assert cand.skill is not None
@@ -677,13 +804,28 @@ class CombatEngine:
                     self.configure_interception(act, cand, interceptables)
                 else:
                     self.configure_interception(act, None, interceptables)
+            else:
+                clash_cands = self.get_clashable_target_actions(
+                    char, skill, targets[0], previous_selections
+                )
+                if len(clash_cands) >= 2:
+                    chosen_cand = min(
+                        clash_cands,
+                        key=lambda a: (
+                            a.skill.base_power
+                            + sum(c.value * c.probability for c in a.skill.coins)
+                        )
+                        if a.skill
+                        else 0,
+                    )
+                    self.configure_clash_target(act, chosen_cand)
 
         return act
 
     def _rollback_selections_to(
         self, target_action: Optional[Action], fallback_order_idx: int
     ) -> int:
-        """撤回到指定已选行动，归还其后所有手牌技能并解除拦截绑定"""
+        """撤回到指定已选行动，归还其后所有手牌技能、解除拦截/拼点绑定并还原行动槽变动"""
         if not self.current_turn_selections:
             return fallback_order_idx
 
@@ -706,11 +848,19 @@ class CombatEngine:
         rewind_order_idx = int(target_action.extra.get("_order_idx", 0))
         while len(self.current_turn_selections) > target_pos:
             act = self.current_turn_selections.pop()
+            if "_prev_action_slots" in act.extra:
+                act.actor.action_slots = max(1, floor_val(act.extra.pop("_prev_action_slots")))
+
             i_act = act.extra.pop("intercept_target_action", None)
             if i_act is not None and i_act.extra.get("intercepted_by") is act:
                 i_act.extra.pop("intercepted_by", None)
             act.extra.pop("intercepted_by", None)
             act.extra.pop("unopposed_skip_actions", None)
+
+            c_act = act.extra.pop("clash_target_action", None)
+            if c_act is not None and c_act.extra.get("clash_reserved_by") is act:
+                c_act.extra.pop("clash_reserved_by", None)
+            act.extra.pop("clash_reserved_by", None)
 
             if (
                 act.skill is not None
@@ -747,8 +897,10 @@ class CombatEngine:
                 if c.statuses
                 else ""
             )
+            team_label = "中立" if getattr(c, "is_neutral", False) else c.team
+            slot_str = f" | 行动槽:{c.action_slots}" if c.action_slots > 1 else ""
             self.log(
-                f"  [{c.team}] {c.name} 速度:{self.get_speed(c)} "
+                f"  [{team_label}] {c.name} 速度:{self.get_speed(c)}{slot_str} "
                 f"HP:{c.hp}/{c.max_hp}({self.format_hp_percent(c)}) "
                 f"(余牌:{len(c.available_skills)}){st_str}"
             )
@@ -830,6 +982,11 @@ class CombatEngine:
                     if not char.alive:
                         order_idx += 1
                         continue
+                    current_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+                    if slot_idx >= current_slots:
+                        order_idx += 1
+                        continue
+
                     pre_ctx = self.events.emit(
                         EventType.BEFORE_SELECT_ACTION,
                         self,
@@ -841,6 +998,7 @@ class CombatEngine:
                         order_idx += 1
                         continue
 
+                    prev_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
                     selector = self.manual_selector
                     try:
                         if char.ai_selector:
@@ -856,6 +1014,7 @@ class CombatEngine:
                                 char, slot_idx, list(self.current_turn_selections)
                             )
                     except UndoSelectionRequest as undo_req:
+                        char.action_slots = prev_action_slots
                         order_idx = self._rollback_selections_to(
                             undo_req.target_action, order_idx
                         )
@@ -872,6 +1031,7 @@ class CombatEngine:
                         try:
                             action.skill.on_select(self, action)
                         except UndoSelectionRequest as undo_req:
+                            char.action_slots = prev_action_slots
                             if (
                                 action.skill is not None
                                 and action.consume_from_hand
@@ -888,6 +1048,10 @@ class CombatEngine:
                             )
                             continue
 
+                    new_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+                    if new_action_slots != prev_action_slots:
+                        action.extra["_prev_action_slots"] = prev_action_slots
+
                     self.current_turn_selections.append(action)
                     self.events.emit(
                         EventType.AFTER_SELECT_ACTION,
@@ -896,25 +1060,50 @@ class CombatEngine:
                         all_selections=self.current_turn_selections,
                     )
 
+                    slot_tag = (
+                        f"[槽位{slot_idx + 1}]"
+                        if (char.action_slots > 1 or slot_idx > 0 or prev_action_slots > 1)
+                        else ""
+                    )
                     if action.skill:
                         tgt_names = ",".join(
-                            f"{t.name}[队友]" if (t.team == char.team and t is not char) else t.name
+                            f"{t.name}[队友]"
+                            if self.is_ally(char, t, include_self=False)
+                            else (f"{t.name}[中立]" if getattr(t, "is_neutral", False) else t.name)
                             for t in action.targets
                         )
                         if action.extra.get("intercept_target_action") is not None:
                             i_act = action.extra["intercept_target_action"]
                             i_sk = i_act.skill.name if i_act.skill else "?"
-                            mode_tag = f" [拦截拼点 -> {i_act.actor.name}({i_sk})]"
+                            i_slot_idx = i_act.extra.get("_slot_idx", 0)
+                            i_slot = (
+                                f"[槽位{i_slot_idx + 1}]"
+                                if (i_act.actor.action_slots > 1 or i_slot_idx > 0)
+                                else ""
+                            )
+                            mode_tag = f" [拦截拼点 -> {i_act.actor.name}{i_slot}({i_sk})]"
+                        elif action.extra.get("clash_target_action") is not None:
+                            c_act = action.extra["clash_target_action"]
+                            c_sk = c_act.skill.name if c_act.skill else "?"
+                            c_slot_idx = c_act.extra.get("_slot_idx", 0)
+                            c_slot = (
+                                f"[槽位{c_slot_idx + 1}]"
+                                if (c_act.actor.action_slots > 1 or c_slot_idx > 0)
+                                else ""
+                            )
+                            mode_tag = f" [指定拼点 -> {c_act.actor.name}{c_slot}({c_sk})]"
                         elif action.extra.get("unopposed_skip_actions"):
                             mode_tag = " [单方面攻击(不换目标)]"
                         else:
                             mode_tag = ""
                         self.log(
-                            f"[选技] {char.name}(速度:{self.get_speed(char)}) 选择 "
+                            f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 选择 "
                             f"[{action.skill.name}({action.skill.format_formula()})] -> {tgt_names}{mode_tag}"
                         )
                     else:
-                        self.log(f"[选技] {char.name}(速度:{self.get_speed(char)}) 无可用技能（本回合只能挨打）")
+                        self.log(
+                            f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 无可用技能（本回合只能挨打）"
+                        )
 
                     order_idx += 1
 
@@ -932,13 +1121,13 @@ class CombatEngine:
                         continue
                 break
 
-            teams = self.get_teams_alive()
-            if len(teams) >= 2:
-                if self._tie_turn_starter in teams:
-                    idx = teams.index(self._tie_turn_starter)
-                    self._tie_turn_starter = teams[(idx + 1) % len(teams)]
+            factions = [fk for fk, _ in self.get_living_factions()]
+            if len(factions) >= 2:
+                if self._tie_turn_starter in factions:
+                    idx = factions.index(self._tie_turn_starter)
+                    self._tie_turn_starter = factions[(idx + 1) % len(factions)]
                 else:
-                    self._tie_turn_starter = teams[0]
+                    self._tie_turn_starter = factions[0]
 
             planned = [
                 a for a in self.current_turn_selections
@@ -1041,6 +1230,7 @@ class CombatEngine:
                 or id(a1) in a2.extra.get("unopposed_skip_actions", ())
             )
 
+        # 1) 高速拦截拼点
         for i in reversed(range(len(actions))):
             if i in used or not _can_clash(actions[i]):
                 continue
@@ -1053,22 +1243,63 @@ class CombatEngine:
                 continue
             if a1.actor is s_act.actor:
                 continue
-            if not self.allow_ally_clash and a1.actor.team == s_act.actor.team:
+            if not self.allow_ally_clash and self.is_ally(a1.actor, s_act.actor, include_self=False):
                 continue
 
             used.add(i)
             used.add(j)
+            assert s_act.skill is not None
             if not s_act.skill.is_aoe and a1.actor not in s_act.targets:
                 orig_names = ",".join(t.name for t in s_act.targets) or "-"
                 s_act.extra["original_targets"] = list(s_act.targets)
                 s_act.targets = [a1.actor]
+                s_slot_idx = s_act.extra.get("_slot_idx", 0)
+                a1_slot_idx = a1.extra.get("_slot_idx", 0)
+                s_slot = (
+                    f"[槽位{s_slot_idx + 1}]"
+                    if (s_act.actor.action_slots > 1 or s_slot_idx > 0)
+                    else ""
+                )
+                a1_slot = (
+                    f"[槽位{a1_slot_idx + 1}]"
+                    if (a1.actor.action_slots > 1 or a1_slot_idx > 0)
+                    else ""
+                )
                 self.log(
-                    f"[拦截拼点] {a1.actor.name}(速度:{self.get_speed(a1.actor)}) 拦截了 "
-                    f"{s_act.actor.name}(速度:{self.get_speed(s_act.actor)}) 的"
+                    f"[拦截拼点] {a1.actor.name}{a1_slot}(速度:{self.get_speed(a1.actor)}) 拦截了 "
+                    f"{s_act.actor.name}{s_slot}(速度:{self.get_speed(s_act.actor)}) 的"
                     f"【{s_act.skill.name}】(原目标 {orig_names} -> 改为 {a1.actor.name})！"
                 )
             clashes.append((a1, s_act))
 
+        # 2) 显式指定拼点槽位（多行动槽二选一）
+        for i, a1 in enumerate(actions):
+            if i in used or not _can_clash(a1):
+                continue
+            s_act = a1.extra.get("clash_target_action")
+            if s_act is None:
+                continue
+            j = idx_map.get(id(s_act))
+            if j is None or j == i or j in used or not _can_clash(s_act):
+                continue
+            if a1.actor is s_act.actor:
+                continue
+            if not self.allow_ally_clash and self.is_ally(a1.actor, s_act.actor, include_self=False):
+                continue
+            if _skip_pair(a1, s_act):
+                continue
+            assert a1.skill is not None
+            valid = (
+                (a1.skill.clash_aoe and s_act.actor in a1.targets)
+                or (s_act.actor in a1.targets and a1.actor in s_act.targets)
+            )
+            if not valid:
+                continue
+            used.add(i)
+            used.add(j)
+            clashes.append((a1, s_act))
+
+        # 3) 双向互指自动配对（拼点群攻优先）
         indices = sorted(
             range(len(actions)),
             key=lambda idx: 0 if (actions[idx].skill and actions[idx].skill.clash_aoe) else 1,
@@ -1083,7 +1314,7 @@ class CombatEngine:
                 a2 = actions[j]
                 if a1.actor is a2.actor:
                     continue
-                if not self.allow_ally_clash and a1.actor.team == a2.actor.team:
+                if not self.allow_ally_clash and self.is_ally(a1.actor, a2.actor, include_self=False):
                     continue
                 if _skip_pair(a1, a2):
                     continue
@@ -1093,6 +1324,7 @@ class CombatEngine:
                     clashes.append((a1, a2))
                     break
 
+        # 4) 剩余拼点群攻拉取指定目标的一个可拼点行动槽
         for i, a1 in enumerate(actions):
             if i in used or not _can_clash(a1) or not a1.skill.clash_aoe:
                 continue
@@ -1101,9 +1333,9 @@ class CombatEngine:
                     continue
                 if a1.actor is a2.actor:
                     continue
-                if not self.allow_ally_clash and a1.actor.team == a2.actor.team:
+                if not self.allow_ally_clash and self.is_ally(a1.actor, a2.actor, include_self=False):
                     continue
-                if id(a2) in a1.extra.get("unopposed_skip_actions", ()):
+                if _skip_pair(a1, a2):
                     continue
                 if a2.actor in a1.targets:
                     used.add(i)
@@ -1133,15 +1365,16 @@ class CombatEngine:
     def _need_aoe_contest(self, aoe_actions: List[Action]) -> bool:
         if len(aoe_actions) <= 1:
             return False
-        if any(a.skill is not None and a.skill.indiscriminate for a in aoe_actions):
-            return True
-        teams = {a.actor.team for a in aoe_actions}
-        return len(teams) > 1
+        return any(
+            self._are_aoe_rivals(aoe_actions[i], aoe_actions[j])
+            for i in range(len(aoe_actions))
+            for j in range(i + 1, len(aoe_actions))
+        )
 
     def _are_aoe_rivals(self, a: Action, b: Action) -> bool:
         if a is b:
             return False
-        if a.actor.team != b.actor.team:
+        if self.is_enemy(a.actor, b.actor):
             return True
         return bool(
             (a.skill and a.skill.indiscriminate)
@@ -1321,22 +1554,28 @@ class CombatEngine:
             if not tgt.alive:
                 continue
 
-            active_actions = [
-                a for a in self.current_turn_selections
-                if a.actor is tgt
-                and a is not aoe_act
-                and not a.cancelled
-                and a.skill is not None
-            ]
-            contest_lost_actions = [
-                a for a in self.current_turn_selections
-                if a.actor is tgt
-                and a is not aoe_act
-                and a.extra.get("aoe_contest_lost")
-                and "aoe_contest_roll" in a.extra
-            ]
+            # 多行动槽目标：只取首个仍可对抗的行动槽（若第1槽无技能/已消耗/已取消，则顺延第2槽顶上）
+            candidate_actions: List[Action] = []
+            for a in self.current_turn_selections:
+                if a.actor is not tgt or a is aoe_act or a.skill is None:
+                    continue
+                if a.extra.get("aoe_resolved") or a.extra.get("action_resolved"):
+                    continue
+                if a.cancelled:
+                    if (
+                        a.extra.get("aoe_contest_lost")
+                        and "aoe_contest_roll" in a.extra
+                        and not a.extra.get("aoe_contest_consumed")
+                    ):
+                        candidate_actions.append(a)
+                else:
+                    candidate_actions.append(a)
 
-            if not active_actions and not contest_lost_actions:
+            candidate_actions.sort(
+                key=lambda a: (a.extra.get("_slot_idx", 0), a.extra.get("_order_idx", 0))
+            )
+
+            if not candidate_actions:
                 t_ctx = self.events.emit(
                     EventType.AOE_TARGET_ROLL,
                     self,
@@ -1358,97 +1597,98 @@ class CombatEngine:
                     )
                 continue
 
-            rolls_for_tgt: List[int] = []
+            defending_act = candidate_actions[0]
+            assert defending_act.skill is not None
+            def_slot_idx = defending_act.extra.get("_slot_idx", 0)
+            slot_tag = (
+                f"[槽位{def_slot_idx + 1}]"
+                if (tgt.action_slots > 1 or def_slot_idx > 0)
+                else ""
+            )
 
-            for lost_act in contest_lost_actions:
-                raw_t_roll = floor_val(lost_act.extra["aoe_contest_roll"])
+            if defending_act.extra.get("aoe_contest_lost"):
+                defending_act.extra["aoe_contest_consumed"] = True
+                raw_t_roll = floor_val(defending_act.extra["aoe_contest_roll"])
                 t_ctx = self.events.emit(
                     EventType.AOE_TARGET_ROLL,
                     self,
                     aoe_action=aoe_act,
                     aoe_roll=aoe_roll,
                     target=tgt,
-                    target_action=lost_act,
+                    target_action=defending_act,
                     target_roll=raw_t_roll,
                 )
                 eff_roll = floor_val(t_ctx.data["target_roll"])
-                rolls_for_tgt.append(eff_roll)
                 if eff_roll < aoe_roll:
                     self.log(
-                        f"  [群攻判定] {tgt.name}[{lost_act.skill.name}] 先行点数 {eff_roll} < {aoe_roll}，"
-                        f"将受到群攻影响！"
+                        f"  [群攻判定] {tgt.name}{slot_tag}[{defending_act.skill.name}] "
+                        f"先行点数 {eff_roll} < {aoe_roll}，将受到群攻影响！"
                     )
+                    hit_targets.append(tgt)
                 else:
                     self.log(
-                        f"  [群攻判定] {tgt.name}[{lost_act.skill.name}] 先行点数 {eff_roll} >= {aoe_roll}，"
-                        f"虽未夺得释放权但抵御了本次群攻！"
+                        f"  [群攻判定] {tgt.name}{slot_tag}[{defending_act.skill.name}] "
+                        f"先行点数 {eff_roll} >= {aoe_roll}，虽未夺得释放权但抵御了本次群攻！"
+                    )
+                continue
+
+            u_act: Optional[Action] = None
+            raw_t_roll = self.roll_skill(defending_act, clash_opponent=None)
+            t_ctx = self.events.emit(
+                EventType.AOE_TARGET_ROLL,
+                self,
+                aoe_action=aoe_act,
+                aoe_roll=aoe_roll,
+                target=tgt,
+                target_action=defending_act,
+                target_roll=raw_t_roll,
+            )
+            eff_roll = floor_val(t_ctx.data["target_roll"])
+
+            if eff_roll < aoe_roll:
+                defending_act.cancelled = True
+                if (
+                    defending_act.skill.has_unbreakable()
+                    or defending_act.extra.get("force_unbreakable")
+                ):
+                    u_act = self._build_unbreakable_action(
+                        aoe_act, defending_act, from_aoe=True
                     )
 
-            for t_act in active_actions:
-                u_act: Optional[Action] = None
-                raw_t_roll = self.roll_skill(t_act, clash_opponent=None)
-                t_ctx = self.events.emit(
-                    EventType.AOE_TARGET_ROLL,
+                self.events.emit(
+                    EventType.AOE_SUPPRESS,
                     self,
                     aoe_action=aoe_act,
                     aoe_roll=aoe_roll,
                     target=tgt,
-                    target_action=t_act,
-                    target_roll=raw_t_roll,
+                    target_action=defending_act,
+                    target_roll=eff_roll,
+                    suppressed=True,
+                    unbreakable_action=u_act,
                 )
-                eff_roll = floor_val(t_ctx.data["target_roll"])
-                rolls_for_tgt.append(eff_roll)
-
-                if eff_roll < aoe_roll:
-                    already_fired = bool(
-                        t_act.extra.get("aoe_resolved") or t_act.extra.get("action_resolved")
-                    )
-                    t_act.cancelled = True
-                    if not already_fired and (
-                        t_act.skill.has_unbreakable() or t_act.extra.get("force_unbreakable")
-                    ):
-                        u_act = self._build_unbreakable_action(aoe_act, t_act, from_aoe=True)
-
-                    self.events.emit(
-                        EventType.AOE_SUPPRESS,
-                        self,
-                        aoe_action=aoe_act,
-                        aoe_roll=aoe_roll,
-                        target=tgt,
-                        target_action=t_act,
-                        target_roll=eff_roll,
-                        suppressed=not already_fired,
-                        unbreakable_action=u_act,
-                    )
-                    if already_fired:
-                        self.log(
-                            f"  [群攻判定] {tgt.name}[{t_act.skill.name}] 点数 {eff_roll} < {aoe_roll}，将受到群攻影响！"
-                        )
-                    elif u_act is not None:
-                        assert u_act.skill is not None
-                        deferred_unbreakables.append(u_act)
-                        if u_act.skill.is_aoe:
-                            orig_tgts = ",".join(x.name for x in self._get_aoe_targets(u_act)) or "敌方全体"
-                            desc = f"以范围群攻({orig_tgts})生效"
-                        else:
-                            orig_tgts = ",".join(x.name for x in u_act.targets) or tgt.name
-                            desc = f"攻击原定目标({orig_tgts})"
-                        self.log(
-                            f"  [群攻判定] {tgt.name}[{t_act.skill.name}] 点数 {eff_roll} < {aoe_roll}，"
-                            f"触发【不可摧毁】碎币 [{u_act.skill.format_formula()}]，将在群攻结束后{desc}！"
-                        )
+                if u_act is not None:
+                    assert u_act.skill is not None
+                    deferred_unbreakables.append(u_act)
+                    if u_act.skill.is_aoe:
+                        orig_tgts = ",".join(x.name for x in self._get_aoe_targets(u_act)) or "敌方全体"
+                        desc = f"以范围群攻({orig_tgts})生效"
                     else:
-                        self.log(
-                            f"  [群攻判定] {tgt.name}[{t_act.skill.name}] 点数 {eff_roll} < {aoe_roll}，"
-                            f"本回合无法使用且将受到群攻影响！"
-                        )
+                        orig_tgts = ",".join(x.name for x in u_act.targets) or tgt.name
+                        desc = f"攻击原定目标({orig_tgts})"
+                    self.log(
+                        f"  [群攻判定] {tgt.name}{slot_tag}[{defending_act.skill.name}] 点数 {eff_roll} < {aoe_roll}，"
+                        f"触发【不可摧毁】碎币 [{u_act.skill.format_formula()}]，将在群攻结束后{desc}！"
+                    )
                 else:
                     self.log(
-                        f"  [群攻判定] {tgt.name}[{t_act.skill.name}] 点数 {eff_roll} >= {aoe_roll}，抵御群攻！"
+                        f"  [群攻判定] {tgt.name}{slot_tag}[{defending_act.skill.name}] 点数 {eff_roll} < {aoe_roll}，"
+                        f"本回合该槽位无法使用且将受到群攻影响！"
                     )
-
-            if max(rolls_for_tgt) < aoe_roll:
                 hit_targets.append(tgt)
+            else:
+                self.log(
+                    f"  [群攻判定] {tgt.name}{slot_tag}[{defending_act.skill.name}] 点数 {eff_roll} >= {aoe_roll}，抵御群攻！"
+                )
 
         for tgt in hit_targets:
             if not aoe_act.actor.alive:
