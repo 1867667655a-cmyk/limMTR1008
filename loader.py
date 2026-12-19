@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 from pathlib import Path
 from typing import Any, List, Optional
 
+from .math_utils import floor_val
 from .models import Character
 
 
@@ -35,6 +37,17 @@ def resolve_character_path(
             return c.resolve()
 
     raise FileNotFoundError(f"找不到角色卡文件: {file_input}")
+
+
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return kw in sig.parameters
 
 
 def load_character_from_file(
@@ -118,6 +131,8 @@ def load_character_from_file(
         char.team = "中立"
 
     return char
+
+
 def load_characters_from_dir(dir_path: str | Path) -> List[tuple[Path, str]]:
     """扫描目录下所有合法外置角色 .py 文件"""
     p = Path(dir_path)
