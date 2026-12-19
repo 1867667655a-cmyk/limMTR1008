@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -55,7 +54,6 @@ class DamageContext:
     def mul_ratio(self, numerator: int, denominator: int) -> None:
         self.damage = floor_mul(self.damage, numerator, denominator)
 
-
 class Skill:
     """技能基类"""
 
@@ -75,7 +73,6 @@ class Skill:
         allow_ally_target: Optional[bool] = None,  # None=跟随引擎设置；True=允许选队友；False=禁止选队友
         tags: Optional[Set[str]] = None,
         extra_data: Optional[Dict[str, Any]] = None,
-        description: str = "",                  # 技能介绍
     ):
         self.skill_id = skill_id
         self.name = name
@@ -103,7 +100,6 @@ class Skill:
         self.allow_ally_target: Optional[bool] = allow_ally_target
         self.tags: Set[str] = set(tags) if tags else set()
         self.extra_data: Dict[str, Any] = dict(extra_data) if extra_data else {}
-        self.description: str = description
 
     def has_unbreakable(self) -> bool:
         return self.unbreakable or any(c.unbreakable for c in self.coins)
@@ -132,20 +128,6 @@ class Skill:
             formula += "[群攻]"
         return formula
 
-    def get_description(self) -> str:
-        """获取技能介绍：优先显式 description，其次 extra_data['description']，最后读取子类 docstring"""
-        desc = (getattr(self, "description", "") or "").strip()
-        if desc:
-            return desc
-        extra_desc = (self.extra_data.get("description") or "").strip() if self.extra_data else ""
-        if extra_desc:
-            return extra_desc
-        if type(self) is not Skill:
-            doc = inspect.getdoc(type(self))
-            if doc:
-                return doc.strip()
-        return "暂无技能介绍。"
-
     def clone(self) -> "Skill":
         cls = self.__class__
         if cls is Skill:
@@ -164,14 +146,12 @@ class Skill:
                 allow_ally_target=self.allow_ally_target,
                 tags=set(self.tags),
                 extra_data=dict(self.extra_data),
-                description=self.description,
             )
         obj = cls.__new__(cls)
         obj.__dict__.update(self.__dict__)
         obj.coins = [c.clone() for c in self.coins]
         obj.tags = set(self.tags)
         obj.extra_data = dict(self.extra_data)
-        obj.description = getattr(self, "description", "")
         return obj
 
     # ---- 钩子方法 ----
@@ -260,17 +240,6 @@ class Passive:
         self.last_triggered_turn: int = -1
         self.last_triggered_round: int = -1
         self._listener_ids: List[int] = []
-
-    def get_description(self) -> str:
-        """获取被动介绍：优先显式 description，其次子类 docstring"""
-        desc = (getattr(self, "description", "") or "").strip()
-        if desc:
-            return desc
-        if type(self) is not Passive:
-            doc = inspect.getdoc(type(self))
-            if doc:
-                return doc.strip()
-        return "暂无被动介绍。"
 
     def bind(
         self,
@@ -364,7 +333,7 @@ class StatusEffect:
         engine.events.unsubscribe_by_owner(self)
         self._listener_ids.clear()
         self.owner = None
-
+NEUTRAL_TEAM_NAMES = {"NEUTRAL", "中立", "中立单位"}
 
 class Character:
     """角色实体"""
@@ -379,13 +348,18 @@ class Character:
         skill_template: Optional[List[Tuple[Skill, int]]] = None,
         passives: Optional[List[Passive]] = None,
         action_slots: int = 1,
+        scale_skills_by_action_slots: bool = True,
+        is_neutral: Optional[bool] = None,
         custom_state: Optional[Dict[str, Any]] = None,
         bgm_tracks: Optional[List[Any]] = None,
         extra_skills: Optional[List[Skill]] = None,
     ):
         self.char_id = char_id
         self.name = name
-        self.team = team
+        team_str = str(team).strip()
+        detected_neutral = team_str.upper() in NEUTRAL_TEAM_NAMES or team_str in NEUTRAL_TEAM_NAMES
+        self.is_neutral: bool = detected_neutral if is_neutral is None else bool(is_neutral)
+        self.team = "中立" if (self.is_neutral and not detected_neutral) else team_str
         self.max_hp = floor_val(max_hp)
         self.hp = floor_val(hp) if hp is not None else self.max_hp
         self.alive: bool = self.hp > 0
@@ -396,7 +370,8 @@ class Character:
 
         self.passives: List[Passive] = list(passives) if passives else []
         self.statuses: Dict[str, StatusEffect] = {}
-        self.action_slots: int = action_slots
+        self.action_slots: int = max(1, floor_val(action_slots))
+        self.scale_skills_by_action_slots: bool = bool(scale_skills_by_action_slots)
         self.custom_state: Dict[str, Any] = dict(custom_state) if custom_state else {}
         self.bgm_tracks: List[Any] = list(bgm_tracks) if bgm_tracks else []
 
@@ -405,10 +380,17 @@ class Character:
     def set_standard_skills(self, skill1: Skill, skill2: Skill, skill3: Skill) -> None:
         self.skill_template = [(skill3, 1), (skill2, 2), (skill1, 3)]
 
+    def get_skill_multiplier(self) -> int:
+        if not self.scale_skills_by_action_slots:
+            return 1
+        return max(1, floor_val(self.action_slots))
+
     def refill_skills(self) -> List[Skill]:
         new_skills: List[Skill] = []
+        multiplier = self.get_skill_multiplier()
         for proto, count in self.skill_template:
-            for _ in range(count):
+            total_count = max(0, floor_val(count)) * multiplier
+            for _ in range(total_count):
                 new_skills.append(proto.clone())
         self.available_skills.extend(new_skills)
         return new_skills
@@ -420,6 +402,7 @@ class Character:
         """汇总角色的模板技能、当前手牌技能及衍生/特殊技能，供界面展示"""
         entries: List[Dict[str, Any]] = []
         seen: Dict[Tuple[str, str], int] = {}
+        multiplier = self.get_skill_multiplier()
 
         hand_snapshot = list(self.available_skills)
         hand_counts: Dict[Tuple[str, str], int] = {}
@@ -428,16 +411,17 @@ class Character:
             hand_counts[key] = hand_counts.get(key, 0) + 1
 
         for proto, tpl_count in list(self.skill_template):
+            scaled_count = max(0, floor_val(tpl_count)) * multiplier
             key = (proto.skill_id or proto.name, proto.name)
             if key in seen:
-                entries[seen[key]]["template_count"] += tpl_count
+                entries[seen[key]]["template_count"] += scaled_count
             else:
                 seen[key] = len(entries)
                 entries.append(
                     {
                         "skill": proto,
                         "source": "template",
-                        "template_count": tpl_count,
+                        "template_count": scaled_count,
                         "hand_count": hand_counts.get(key, 0),
                     }
                 )
