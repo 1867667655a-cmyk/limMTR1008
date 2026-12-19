@@ -13,32 +13,46 @@ from engine import (
 )
 
 
-def parse_battle_size(raw: str) -> Tuple[int, int]:
+def parse_battle_size(raw: str) -> Tuple[int, int, int]:
     s = raw.strip()
     if s.isdigit():
         n = int(s)
         if n > 0:
-            return n, n
-    m = re.fullmatch(r"(\d+)\s*[vVxX×:\s]\s*(\d+)", s)
-    if m:
-        n1, n2 = int(m.group(1)), int(m.group(2))
-        if n1 > 0 and n2 > 0:
-            return n1, n2
-    raise ValueError("格式无效，请输入正整数（如 1、3）或双方人数（如 2v3）")
+            return n, n, 0
+    m3 = re.fullmatch(r"(\d+)\s*[vVxX×:\s]\s*(\d+)\s*[vVxX×:\s]\s*(\d+)", s)
+    if m3:
+        n1, n2, n3 = int(m3.group(1)), int(m3.group(2)), int(m3.group(3))
+        if n1 >= 0 and n2 >= 0 and n3 >= 0 and (n1 + n2 + n3) >= 2:
+            return n1, n2, n3
+    m2 = re.fullmatch(r"(\d+)\s*[vVxX×:\s]\s*(\d+)", s)
+    if m2:
+        n1, n2 = int(m2.group(1)), int(m2.group(2))
+        if n1 >= 0 and n2 >= 0 and (n1 + n2) >= 1:
+            return n1, n2, -1  # -1 表示待询问额外中立单位数量
+    raise ValueError("格式无效，请输入正整数（如 1、3）或人数（如 2v3、1v1v1、0v0v2）")
 
 
-def prompt_battle_size() -> Tuple[int, int]:
+def prompt_battle_size() -> Tuple[int, int, int]:
     while True:
-        raw = input("请输入几人作战（如输入 1 表示 1v1，3 表示 3v3，或 2v3 表示 P1 2人 vs P2 3人）: ")
+        raw = input(
+            "请输入几人作战（如 1 表示 1v1，2v3 表示 P1 2人 vs P2 3人，1v1v1 表示含1名中立单位）: "
+        )
         try:
-            n1, n2 = parse_battle_size(raw)
-            print(f"已确认作战规模：P1({n1}人) VS P2({n2}人)\n")
-            return n1, n2
+            n1, n2, n_neutral = parse_battle_size(raw)
+            if n_neutral == -1:
+                extra = input("请输入额外入场的中立单位数量 (直接回车默认 0): ").strip()
+                n_neutral = int(extra) if extra.isdigit() else 0
+            if (n1 + n2 + n_neutral) < 2:
+                print("  [错误] 至少需要 2 名单位才能开战！")
+                continue
+            neutral_desc = f" vs 中立({n_neutral}人)" if n_neutral > 0 else ""
+            print(f"已确认作战规模：P1({n1}人) VS P2({n2}人){neutral_desc}\n")
+            return n1, n2, n_neutral
         except ValueError as e:
             print(f"  [错误] {e}")
 
 
-def prompt_roster(n1: int, n2: int, char_dir: Path) -> List[Character]:
+def prompt_roster(n1: int, n2: int, n_neutral: int, char_dir: Path) -> List[Character]:
     available = load_characters_from_dir(char_dir)
     print(f"当前目录 ({char_dir.name}/) 扫描到的角色卡文件:")
     if available:
@@ -51,32 +65,40 @@ def prompt_roster(n1: int, n2: int, char_dir: Path) -> List[Character]:
     roster: List[Character] = []
     name_counts: Dict[str, int] = {}
 
-    def _input_team(team: str, count: int) -> None:
+    def _input_team(team: str, count: int, is_neutral: bool = False) -> None:
+        label = "中立" if is_neutral else team
         for idx in range(1, count + 1):
             while True:
-                fname = input(f"请输入 {team} 第 {idx} 位入场角色卡文件名: ").strip()
+                fname = input(f"请输入 {label} 第 {idx} 位入场角色卡文件名: ").strip()
                 if not fname:
                     continue
                 try:
-                    char = load_character_from_file(fname, team=team, search_dir=char_dir)
-                    char.char_id = f"{char.char_id}_{team}_{idx}"
+                    load_kwargs = {"is_neutral": True} if is_neutral else {}
+                    char = load_character_from_file(
+                        fname, team=team, search_dir=char_dir, **load_kwargs
+                    )
+                    char.char_id = f"{char.char_id}_{label}_{idx}"
                     base_name = char.name
                     name_counts[base_name] = name_counts.get(base_name, 0) + 1
                     roster.append(char)
-                    print(f"  -> 已入场: [{team}] {char.name} (HP: {char.hp}/{char.max_hp})")
+                    tag = "中立" if char.is_neutral else char.team
+                    print(f"  -> 已入场: [{tag}] {char.name} (HP: {char.hp}/{char.max_hp})")
                     break
                 except Exception as e:
                     print(f"  [加载失败] {e}")
                     traceback.print_exc(limit=1)
 
-    _input_team("P1", n1)
-    _input_team("P2", n2)
+    _input_team("P1", n1, is_neutral=False)
+    _input_team("P2", n2, is_neutral=False)
+    if n_neutral > 0:
+        _input_team("中立", n_neutral, is_neutral=True)
 
     seen_counter: Dict[str, int] = {}
     for c in roster:
         if name_counts[c.name] > 1:
             seen_counter[c.name] = seen_counter.get(c.name, 0) + 1
-            c.name = f"{c.name}#{seen_counter[c.name]}({c.team})"
+            tag = "中立" if c.is_neutral else c.team
+            c.name = f"{c.name}#{seen_counter[c.name]}({tag})"
 
     return roster
 
@@ -87,29 +109,44 @@ def cli_manual_selector(
     slot_idx: int,
     previous_selections: List[Action],
 ) -> Action:
-    """文本交互选技：任意输入阶段均可通过输入 a/auto 切换自动投掷；支持速度拦截与选择攻击队友"""
+    """文本交互选技：支持多行动槽、中立单位、选择攻击队友、速度拦截与多槽位二选一拼点"""
     usable = [
         sk
         for sk in char.get_usable_skills(engine)
         if sk.is_aoe or sk.clash_aoe or engine.get_selectable_targets(char, sk, for_ai=False)
     ]
 
+    team_tag = "中立" if char.is_neutral else char.team
+    slot_label = f"槽位 {slot_idx + 1}/{max(1, char.action_slots)}"
     print(
-        f"\n>>> 轮到 [{char.team}] {char.name} "
+        f"\n>>> 轮到 [{team_tag}] {char.name} "
         f"(速度:{engine.get_speed(char)} | HP:{char.hp}/{char.max_hp} {engine.format_hp_percent(char)}) 选择技能 "
-        f"(槽位 {slot_idx + 1} | 自动投掷: {'开启' if engine.auto_roll else '关闭'}):"
+        f"({slot_label} | 自动投掷: {'开启' if engine.auto_roll else '关闭'}):"
     )
     if previous_selections:
         print("  [本回合已选情报]")
         for act in previous_selections:
             s_name = f"{act.skill.name}({act.skill.format_formula()})" if act.skill else "无技能(挨打)"
             tgts = ",".join(
-                f"{t.name}[队友]" if (t.team == act.actor.team and t is not act.actor) else t.name
+                f"{t.name}[队友]"
+                if engine.is_ally(act.actor, t, include_self=False)
+                else (f"{t.name}[中立]" if t.is_neutral else t.name)
                 for t in act.targets
             ) or "-"
-            tag = " [已被拦截]" if act.extra.get("intercepted_by") else ""
+            a_slot_idx = act.extra.get("_slot_idx", 0)
+            a_slot = (
+                f"[槽位{a_slot_idx + 1}]"
+                if (act.actor.action_slots > 1 or a_slot_idx > 0)
+                else ""
+            )
+            tag = ""
+            if act.extra.get("intercepted_by"):
+                tag = " [已被拦截]"
+            elif act.extra.get("clash_reserved_by"):
+                tag = " [已被锁定拼点]"
+            actor_team = "中立" if act.actor.is_neutral else act.actor.team
             print(
-                f"    - [{act.actor.team}] {act.actor.name}"
+                f"    - [{actor_team}] {act.actor.name}{a_slot}"
                 f"(速度:{engine.get_speed(act.actor)} | {engine.format_hp_percent(act.actor)}): "
                 f"{s_name} -> {tgts}{tag}"
             )
@@ -119,7 +156,7 @@ def cli_manual_selector(
         print(f"  [自身状态] {st_str}")
 
     if not usable:
-        print("  当前无可用技能，本回合只能挨打。")
+        print("  当前无可用技能，本回合该槽位只能挨打。")
         return Action(actor=char, skill=None, targets=[], consume_from_hand=False)
 
     print("  [可用技能]")
@@ -148,15 +185,18 @@ def cli_manual_selector(
         for idx, tgt in enumerate(pool):
             if tgt is char:
                 side = "自身"
-            elif tgt.team == char.team:
+            elif tgt.is_neutral:
+                side = "中立/敌方"
+            elif engine.is_ally(char, tgt, include_self=False):
                 side = "友方/队友"
             else:
                 side = "敌方"
             st = ", ".join(f"{k}:{v.stacks}" for k, v in tgt.statuses.items())
             st_info = f" | 状态: {st}" if st else ""
+            slot_info = f" | 槽位:{tgt.action_slots}" if tgt.action_slots > 1 else ""
             print(
                 f"    {idx}: [{side}] {tgt.name} "
-                f"(速度:{engine.get_speed(tgt)} | HP:{tgt.hp}/{tgt.max_hp} {engine.format_hp_percent(tgt)}{st_info})"
+                f"(速度:{engine.get_speed(tgt)}{slot_info} | HP:{tgt.hp}/{tgt.max_hp} {engine.format_hp_percent(tgt)}{st_info})"
             )
         while True:
             traw = input("  请输入目标编号 (输入 a 可切换自动投掷): ").strip().lower()
@@ -194,9 +234,15 @@ def cli_manual_selector(
             print(f"    0: 单方面攻击（不改变 {tgt.name} 的原攻击对象，直接发动单方面攻击）")
             for i, s_act in enumerate(interceptables, start=1):
                 orig = ",".join(t.name for t in s_act.targets) or "-"
+                s_slot_idx = s_act.extra.get("_slot_idx", 0)
+                s_slot = (
+                    f"[槽位{s_slot_idx + 1}]"
+                    if (s_act.actor.action_slots > 1 or s_slot_idx > 0)
+                    else ""
+                )
                 assert s_act.skill is not None
                 print(
-                    f"    {i}: 拦截拼点 -> 拦截【{s_act.skill.name}({s_act.skill.format_formula()})】"
+                    f"    {i}: 拦截拼点 -> 拦截 {s_slot}【{s_act.skill.name}({s_act.skill.format_formula()})】"
                     f"（原目标: {orig} -> 改为与你拼点）"
                 )
             while True:
@@ -211,6 +257,32 @@ def cli_manual_selector(
                     engine.configure_interception(act, chosen_intercept, interceptables)
                     break
                 print("  输入无效，请重新输入。")
+        else:
+            clash_cands = engine.get_clashable_target_actions(
+                char, chosen_skill, tgt, previous_selections
+            )
+            if len(clash_cands) >= 2:
+                print(
+                    f"  [多行动槽拼点] {tgt.name} 有多个可拼点行动槽，请选择与之拼点的槽位："
+                )
+                for i, c_act in enumerate(clash_cands, start=1):
+                    orig = ",".join(t.name for t in c_act.targets) or "-"
+                    c_slot = f"[槽位{c_act.extra.get('_slot_idx', 0) + 1}]"
+                    assert c_act.skill is not None
+                    print(
+                        f"    {i}: 与 {c_slot}【{c_act.skill.name}({c_act.skill.format_formula()})】"
+                        f"（目标: {orig}）拼点"
+                    )
+                while True:
+                    craw = input("  请输入编号 (输入 a 可切换自动投掷): ").strip().lower()
+                    if craw in ("a", "auto", "t"):
+                        state = engine.toggle_auto_roll()
+                        print(f"  [系统] 自动投掷已{'开启' if state else '关闭'}！")
+                        continue
+                    if craw.isdigit() and 1 <= int(craw) <= len(clash_cands):
+                        engine.configure_clash_target(act, clash_cands[int(craw) - 1])
+                        break
+                    print("  输入无效，请重新输入。")
 
     return act
 
@@ -219,12 +291,12 @@ def main() -> None:
     print("=== 回合制拼点对战引擎 ===")
     char_dir = Path(__file__).parent / "characters"
 
-    n1, n2 = prompt_battle_size()
-    roster = prompt_roster(n1, n2, char_dir)
+    n1, n2, n_neutral = prompt_battle_size()
+    roster = prompt_roster(n1, n2, n_neutral, char_dir)
 
     print("\n选择操控方式:")
-    print("  1: 全员手动输入（P1 与 P2 均由控制台手动选技）")
-    print("  2: P1 手动，P2 自动AI")
+    print("  1: 全员手动输入（P1、P2 与中立单位均由控制台手动选技）")
+    print("  2: P1 手动，P2 与中立单位自动AI")
     print("  3: 全员自动AI推演")
     mode = input("请输入模式编号 (默认 1): ").strip() or "1"
 
@@ -242,11 +314,11 @@ def main() -> None:
     if mode == "1":
         engine.manual_selector = cli_manual_selector
     elif mode == "2":
-        def p1_manual_p2_ai(eng, char, slot_idx, prev):
-            if char.team == "P1":
+        def p1_manual_others_ai(eng, char, slot_idx, prev):
+            if not char.is_neutral and char.team == "P1":
                 return cli_manual_selector(eng, char, slot_idx, prev)
             return eng._default_ai_select(char, slot_idx, prev)
-        engine.manual_selector = p1_manual_p2_ai
+        engine.manual_selector = p1_manual_others_ai
 
     engine.run_game()
 
