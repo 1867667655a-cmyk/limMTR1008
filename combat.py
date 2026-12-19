@@ -21,6 +21,11 @@ class UndoSelectionRequest(Exception):
         self.target_action = target_action
 
 
+class _ForceEndTurn(Exception):
+    """内部控制异常：用于从任意结算深度立即中止本回合后续动作"""
+    pass
+
+
 class CombatEngine:
     def __init__(
         self,
@@ -68,6 +73,8 @@ class CombatEngine:
         self.action_queue: Deque[Action] = deque()
         self.current_turn_selections: List[Action] = []
         self._turn_speeds: Dict[int, int] = {}
+        self._turn_force_ended: bool = False
+        self._in_turn_execution: bool = False
         self.game_over: bool = False
         self.winner_team: Optional[str] = None
 
@@ -119,6 +126,20 @@ class CombatEngine:
                 ):
                     act.cancelled = True
         return new_slots
+
+    def force_end_turn(self, reason: str = "") -> None:
+        """强制结束当前回合（清空队列、作废剩余未结算行动且不返还手牌）"""
+        self._turn_force_ended = True
+        self.action_queue.clear()
+        for act in self.current_turn_selections:
+            if not act.extra.get("action_resolved") and not act.extra.get("aoe_resolved"):
+                act.cancelled = True
+        if reason:
+            self.log(f"[强制结束回合] {reason}")
+        else:
+            self.log("[强制结束回合] 本回合被强制结束！")
+        if self._in_turn_execution:
+            raise _ForceEndTurn()
 
     # ------------------------------------------------------------------
     # 查询与敌我/阵营判定辅助
@@ -569,6 +590,8 @@ class CombatEngine:
     # 追击与外部动作插入
     # ------------------------------------------------------------------
     def enqueue_action(self, action: Action, front: bool = False) -> None:
+        if self._turn_force_ended:
+            return
         if front:
             self.action_queue.appendleft(action)
         else:
@@ -959,241 +982,253 @@ class CombatEngine:
     def run_turn(self) -> None:
         self.log(f"\n--- 第 {self.round_num} 轮 / 第 {self.turn_in_round} 回合 ---")
         self._turn_speeds = self.compute_speed_map()
+        self._turn_force_ended = False
+        self._in_turn_execution = True
+        self.current_turn_selections = []
         try:
-            self.events.emit(
-                EventType.TURN_START,
-                self,
-                round_num=self.round_num,
-                turn_in_round=self.turn_in_round,
-                global_turn=self.global_turn,
-            )
-            self.bgm.evaluate(reason="回合开始")
+            try:
+                self.events.emit(
+                    EventType.TURN_START,
+                    self,
+                    round_num=self.round_num,
+                    turn_in_round=self.turn_in_round,
+                    global_turn=self.global_turn,
+                )
+                self.bgm.evaluate(reason="回合开始")
 
-            if self.show_turn_board:
-                self._log_turn_board()
+                if self.show_turn_board:
+                    self._log_turn_board()
 
-            order = self.compute_selection_order()
-            self.current_turn_selections = []
+                order = self.compute_selection_order()
 
-            order_idx = 0
-            while True:
-                while order_idx < len(order):
-                    char, slot_idx = order[order_idx]
-                    if not char.alive:
-                        order_idx += 1
-                        continue
-                    current_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
-                    if slot_idx >= current_slots:
-                        order_idx += 1
-                        continue
+                order_idx = 0
+                while True:
+                    while order_idx < len(order):
+                        if self._turn_force_ended:
+                            break
+                        char, slot_idx = order[order_idx]
+                        if not char.alive:
+                            order_idx += 1
+                            continue
+                        current_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+                        if slot_idx >= current_slots:
+                            order_idx += 1
+                            continue
 
-                    pre_ctx = self.events.emit(
-                        EventType.BEFORE_SELECT_ACTION,
-                        self,
-                        character=char,
-                        slot_idx=slot_idx,
-                        previous_selections=self.current_turn_selections,
-                    )
-                    if pre_ctx.cancelled:
-                        order_idx += 1
-                        continue
-
-                    prev_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
-                    selector = self.manual_selector
-                    try:
-                        if char.ai_selector:
-                            action = char.ai_selector(
-                                self, char, slot_idx, list(self.current_turn_selections)
-                            )
-                        elif selector:
-                            action = selector(
-                                self, char, slot_idx, list(self.current_turn_selections)
-                            )
-                        else:
-                            action = self._default_ai_select(
-                                char, slot_idx, list(self.current_turn_selections)
-                            )
-                    except UndoSelectionRequest as undo_req:
-                        char.action_slots = prev_action_slots
-                        order_idx = self._rollback_selections_to(
-                            undo_req.target_action, order_idx
+                        pre_ctx = self.events.emit(
+                            EventType.BEFORE_SELECT_ACTION,
+                            self,
+                            character=char,
+                            slot_idx=slot_idx,
+                            previous_selections=self.current_turn_selections,
                         )
-                        continue
+                        if pre_ctx.cancelled:
+                            order_idx += 1
+                            continue
 
-                    action.extra["_order_idx"] = order_idx
-                    action.extra["_slot_idx"] = slot_idx
-
-                    if action.skill is not None:
-                        if action.consume_from_hand and action.skill in char.available_skills:
-                            orig_idx = char.available_skills.index(action.skill)
-                            action.extra["_hand_orig_idx"] = orig_idx
-                            char.available_skills.remove(action.skill)
+                        prev_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+                        selector = self.manual_selector
                         try:
-                            action.skill.on_select(self, action)
+                            if char.ai_selector:
+                                action = char.ai_selector(
+                                    self, char, slot_idx, list(self.current_turn_selections)
+                                )
+                            elif selector:
+                                action = selector(
+                                    self, char, slot_idx, list(self.current_turn_selections)
+                                )
+                            else:
+                                action = self._default_ai_select(
+                                    char, slot_idx, list(self.current_turn_selections)
+                                )
                         except UndoSelectionRequest as undo_req:
                             char.action_slots = prev_action_slots
-                            if (
-                                action.skill is not None
-                                and action.consume_from_hand
-                                and not action.extra.get("_skip_undo_restore")
-                                and action.skill not in char.available_skills
-                            ):
-                                orig_idx = action.extra.pop("_hand_orig_idx", None)
-                                if isinstance(orig_idx, int) and 0 <= orig_idx <= len(char.available_skills):
-                                    char.available_skills.insert(orig_idx, action.skill)
-                                else:
-                                    char.available_skills.append(action.skill)
                             order_idx = self._rollback_selections_to(
                                 undo_req.target_action, order_idx
                             )
                             continue
 
-                    new_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
-                    if new_action_slots != prev_action_slots:
-                        action.extra["_prev_action_slots"] = prev_action_slots
+                        action.extra["_order_idx"] = order_idx
+                        action.extra["_slot_idx"] = slot_idx
 
-                    self.current_turn_selections.append(action)
-                    self.events.emit(
-                        EventType.AFTER_SELECT_ACTION,
-                        self,
-                        action=action,
-                        all_selections=self.current_turn_selections,
-                    )
+                        if action.skill is not None:
+                            if action.consume_from_hand and action.skill in char.available_skills:
+                                orig_idx = char.available_skills.index(action.skill)
+                                action.extra["_hand_orig_idx"] = orig_idx
+                                char.available_skills.remove(action.skill)
+                            try:
+                                action.skill.on_select(self, action)
+                            except UndoSelectionRequest as undo_req:
+                                char.action_slots = prev_action_slots
+                                if (
+                                    action.skill is not None
+                                    and action.consume_from_hand
+                                    and not action.extra.get("_skip_undo_restore")
+                                    and action.skill not in char.available_skills
+                                ):
+                                    orig_idx = action.extra.pop("_hand_orig_idx", None)
+                                    if isinstance(orig_idx, int) and 0 <= orig_idx <= len(char.available_skills):
+                                        char.available_skills.insert(orig_idx, action.skill)
+                                    else:
+                                        char.available_skills.append(action.skill)
+                                order_idx = self._rollback_selections_to(
+                                    undo_req.target_action, order_idx
+                                )
+                                continue
 
-                    slot_tag = (
-                        f"[槽位{slot_idx + 1}]"
-                        if (char.action_slots > 1 or slot_idx > 0 or prev_action_slots > 1)
-                        else ""
-                    )
-                    if action.skill:
-                        tgt_names = ",".join(
-                            f"{t.name}[队友]"
-                            if self.is_ally(char, t, include_self=False)
-                            else (f"{t.name}[中立]" if getattr(t, "is_neutral", False) else t.name)
-                            for t in action.targets
+                        new_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+                        if new_action_slots != prev_action_slots:
+                            action.extra["_prev_action_slots"] = prev_action_slots
+
+                        self.current_turn_selections.append(action)
+                        self.events.emit(
+                            EventType.AFTER_SELECT_ACTION,
+                            self,
+                            action=action,
+                            all_selections=self.current_turn_selections,
                         )
-                        if action.extra.get("intercept_target_action") is not None:
-                            i_act = action.extra["intercept_target_action"]
-                            i_sk = i_act.skill.name if i_act.skill else "?"
-                            i_slot_idx = i_act.extra.get("_slot_idx", 0)
-                            i_slot = (
-                                f"[槽位{i_slot_idx + 1}]"
-                                if (i_act.actor.action_slots > 1 or i_slot_idx > 0)
-                                else ""
+
+                        slot_tag = (
+                            f"[槽位{slot_idx + 1}]"
+                            if (char.action_slots > 1 or slot_idx > 0 or prev_action_slots > 1)
+                            else ""
+                        )
+                        if action.skill:
+                            tgt_names = ",".join(
+                                f"{t.name}[队友]"
+                                if self.is_ally(char, t, include_self=False)
+                                else (f"{t.name}[中立]" if getattr(t, "is_neutral", False) else t.name)
+                                for t in action.targets
                             )
-                            mode_tag = f" [拦截拼点 -> {i_act.actor.name}{i_slot}({i_sk})]"
-                        elif action.extra.get("clash_target_action") is not None:
-                            c_act = action.extra["clash_target_action"]
-                            c_sk = c_act.skill.name if c_act.skill else "?"
-                            c_slot_idx = c_act.extra.get("_slot_idx", 0)
-                            c_slot = (
-                                f"[槽位{c_slot_idx + 1}]"
-                                if (c_act.actor.action_slots > 1 or c_slot_idx > 0)
-                                else ""
+                            if action.extra.get("intercept_target_action") is not None:
+                                i_act = action.extra["intercept_target_action"]
+                                i_sk = i_act.skill.name if i_act.skill else "?"
+                                i_slot_idx = i_act.extra.get("_slot_idx", 0)
+                                i_slot = (
+                                    f"[槽位{i_slot_idx + 1}]"
+                                    if (i_act.actor.action_slots > 1 or i_slot_idx > 0)
+                                    else ""
+                                )
+                                mode_tag = f" [拦截拼点 -> {i_act.actor.name}{i_slot}({i_sk})]"
+                            elif action.extra.get("clash_target_action") is not None:
+                                c_act = action.extra["clash_target_action"]
+                                c_sk = c_act.skill.name if c_act.skill else "?"
+                                c_slot_idx = c_act.extra.get("_slot_idx", 0)
+                                c_slot = (
+                                    f"[槽位{c_slot_idx + 1}]"
+                                    if (c_act.actor.action_slots > 1 or c_slot_idx > 0)
+                                    else ""
+                                )
+                                mode_tag = f" [指定拼点 -> {c_act.actor.name}{c_slot}({c_sk})]"
+                            elif action.extra.get("unopposed_skip_actions"):
+                                mode_tag = " [单方面攻击(不换目标)]"
+                            else:
+                                mode_tag = ""
+                            self.log(
+                                f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 选择 "
+                                f"[{action.skill.name}({action.skill.format_formula()})] -> {tgt_names}{mode_tag}"
                             )
-                            mode_tag = f" [指定拼点 -> {c_act.actor.name}{c_slot}({c_sk})]"
-                        elif action.extra.get("unopposed_skip_actions"):
-                            mode_tag = " [单方面攻击(不换目标)]"
                         else:
-                            mode_tag = ""
-                        self.log(
-                            f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 选择 "
-                            f"[{action.skill.name}({action.skill.format_formula()})] -> {tgt_names}{mode_tag}"
-                        )
-                    else:
-                        self.log(
-                            f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 无可用技能（本回合只能挨打）"
-                        )
+                            self.log(
+                                f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 无可用技能（本回合只能挨打）"
+                            )
 
-                    order_idx += 1
+                        order_idx += 1
 
-                if (
-                    self.confirm_selections_handler is not None
-                    and any(a.extra.get("_is_manual") for a in self.current_turn_selections)
-                    and not self.check_victory()
-                ):
-                    try:
-                        self.confirm_selections_handler(self, list(self.current_turn_selections))
-                    except UndoSelectionRequest as undo_req:
-                        order_idx = self._rollback_selections_to(
-                            undo_req.target_action, order_idx
-                        )
-                        continue
-                break
-
-            factions = [fk for fk, _ in self.get_living_factions()]
-            if len(factions) >= 2:
-                if self._tie_turn_starter in factions:
-                    idx = factions.index(self._tie_turn_starter)
-                    self._tie_turn_starter = factions[(idx + 1) % len(factions)]
-                else:
-                    self._tie_turn_starter = factions[0]
-
-            planned = [
-                a for a in self.current_turn_selections
-                if not a.cancelled and a.skill is not None
-            ]
-
-            # 1) 非拼点群攻优先结算
-            non_clash_aoes = [
-                a for a in planned
-                if a.skill is not None and a.skill.is_aoe and not a.skill.clash_aoe and a.actor.alive
-            ]
-            if len(non_clash_aoes) == 1:
-                self._resolve_aoe(non_clash_aoes[0])
-                self._drain_pursuit_queue()
-            elif len(non_clash_aoes) > 1:
-                if self._need_aoe_contest(non_clash_aoes):
-                    winners = self._resolve_aoe_contest(non_clash_aoes)
-                else:
-                    winners = non_clash_aoes
-
-                for aoe_act in winners:
-                    if self.check_victory():
-                        break
-                    if aoe_act.cancelled or not aoe_act.actor.alive:
-                        continue
-                    self._resolve_aoe(
-                        aoe_act,
-                        pre_rolled_aoe=aoe_act.extra.get("aoe_contest_roll"),
-                    )
-                    self._drain_pursuit_queue()
-
-                if winners and not self.check_victory():
-                    for act in non_clash_aoes:
-                        if self.check_victory():
-                            break
-                        if (
-                            act.extra.get("aoe_contest_lost")
-                            and act.actor.alive
-                            and act.skill is not None
-                            and (act.skill.has_unbreakable() or act.extra.get("force_unbreakable"))
-                        ):
-                            u_act = self._build_unbreakable_action(winners[0], act, from_aoe=True)
-                            if u_act is not None:
-                                self._resolve_unbreakable_attack(u_act)
-                                self._drain_pursuit_queue()
-
-            # 2) 拼点群攻与其余常规技能进入拼点/单方面攻击阶段
-            remaining = [
-                a for a in planned
-                if not a.cancelled
-                and a.skill is not None
-                and not a.extra.get("aoe_resolved")
-            ]
-            self.events.emit(EventType.RESOLVE_MATCHUPS, self, actions=remaining)
-
-            clashes, unopposed = self._pair_actions(remaining)
-
-            for act1, act2 in clashes:
-                if self.check_victory():
+                    if (
+                        not self._turn_force_ended
+                        and self.confirm_selections_handler is not None
+                        and any(a.extra.get("_is_manual") for a in self.current_turn_selections)
+                        and not self.check_victory()
+                    ):
+                        try:
+                            self.confirm_selections_handler(self, list(self.current_turn_selections))
+                        except UndoSelectionRequest as undo_req:
+                            order_idx = self._rollback_selections_to(
+                                undo_req.target_action, order_idx
+                            )
+                            continue
                     break
-                self._resolve_clash(act1, act2)
-                self._drain_pursuit_queue()
 
-            for act in unopposed:
-                self.action_queue.append(act)
-            self._drain_pursuit_queue()
+                factions = [fk for fk, _ in self.get_living_factions()]
+                if len(factions) >= 2:
+                    if self._tie_turn_starter in factions:
+                        idx = factions.index(self._tie_turn_starter)
+                        self._tie_turn_starter = factions[(idx + 1) % len(factions)]
+                    else:
+                        self._tie_turn_starter = factions[0]
+
+                planned = [
+                    a for a in self.current_turn_selections
+                    if not a.cancelled and a.skill is not None
+                ]
+
+                # 1) 非拼点群攻优先结算
+                non_clash_aoes = [
+                    a for a in planned
+                    if a.skill is not None and a.skill.is_aoe and not a.skill.clash_aoe and a.actor.alive
+                ]
+                if len(non_clash_aoes) == 1 and not self._turn_force_ended:
+                    self._resolve_aoe(non_clash_aoes[0])
+                    self._drain_pursuit_queue()
+                elif len(non_clash_aoes) > 1 and not self._turn_force_ended:
+                    if self._need_aoe_contest(non_clash_aoes):
+                        winners = self._resolve_aoe_contest(non_clash_aoes)
+                    else:
+                        winners = non_clash_aoes
+
+                    for aoe_act in winners:
+                        if self._turn_force_ended or self.check_victory():
+                            break
+                        if aoe_act.cancelled or not aoe_act.actor.alive:
+                            continue
+                        self._resolve_aoe(
+                            aoe_act,
+                            pre_rolled_aoe=aoe_act.extra.get("aoe_contest_roll"),
+                        )
+                        self._drain_pursuit_queue()
+
+                    if winners and not self._turn_force_ended and not self.check_victory():
+                        for act in non_clash_aoes:
+                            if self._turn_force_ended or self.check_victory():
+                                break
+                            if (
+                                act.extra.get("aoe_contest_lost")
+                                and act.actor.alive
+                                and act.skill is not None
+                                and (act.skill.has_unbreakable() or act.extra.get("force_unbreakable"))
+                            ):
+                                u_act = self._build_unbreakable_action(winners[0], act, from_aoe=True)
+                                if u_act is not None:
+                                    self._resolve_unbreakable_attack(u_act)
+                                    self._drain_pursuit_queue()
+
+                # 2) 拼点群攻与其余常规技能进入拼点/单方面攻击阶段
+                if not self._turn_force_ended and not self.check_victory():
+                    remaining = [
+                        a for a in planned
+                        if not a.cancelled
+                        and a.skill is not None
+                        and not a.extra.get("aoe_resolved")
+                    ]
+                    self.events.emit(EventType.RESOLVE_MATCHUPS, self, actions=remaining)
+
+                    clashes, unopposed = self._pair_actions(remaining)
+
+                    for act1, act2 in clashes:
+                        if self._turn_force_ended or self.check_victory():
+                            break
+                        self._resolve_clash(act1, act2)
+                        self._drain_pursuit_queue()
+
+                    if not self._turn_force_ended and not self.check_victory():
+                        for act in unopposed:
+                            self.action_queue.append(act)
+                        self._drain_pursuit_queue()
+            except _ForceEndTurn:
+                pass
+            finally:
+                self._in_turn_execution = False
 
             if not self.check_victory():
                 self.events.emit(
@@ -1201,10 +1236,16 @@ class CombatEngine:
                     self,
                     round_num=self.round_num,
                     turn_in_round=self.turn_in_round,
+                    force_ended=self._turn_force_ended,
                 )
-            self._drain_pursuit_queue()
+            if self._turn_force_ended:
+                self.action_queue.clear()
+            else:
+                self._drain_pursuit_queue()
             self.bgm.evaluate(reason="回合结束")
         finally:
+            self._in_turn_execution = False
+            self._turn_force_ended = False
             self._turn_speeds.clear()
 
     def _pair_actions(
@@ -1350,7 +1391,7 @@ class CombatEngine:
         return clashes, unopposed
 
     def _drain_pursuit_queue(self) -> None:
-        while self.action_queue and not self.check_victory():
+        while self.action_queue and not self._turn_force_ended and not self.check_victory():
             act = self.action_queue.popleft()
             if act.cancelled or not act.actor.alive or act.skill is None:
                 continue
@@ -1388,7 +1429,7 @@ class CombatEngine:
         start_ctx = self.events.emit(
             EventType.AOE_CONTEST_START, self, actions=aoe_actions
         )
-        if start_ctx.cancelled:
+        if self._turn_force_ended or start_ctx.cancelled:
             for act in aoe_actions:
                 act.cancelled = True
             return []
@@ -1397,7 +1438,7 @@ class CombatEngine:
         final_winners: List[Action] = []
         tie_count = 0
 
-        while contenders:
+        while contenders and not self._turn_force_ended:
             rolls: Dict[int, int] = {}
             roll_list: List[Tuple[Action, int]] = []
             for act in contenders:
@@ -1513,7 +1554,7 @@ class CombatEngine:
         aoe_act: Action,
         pre_rolled_aoe: Optional[int] = None,
     ) -> None:
-        if aoe_act.cancelled or not aoe_act.actor.alive or aoe_act.skill is None:
+        if self._turn_force_ended or aoe_act.cancelled or not aoe_act.actor.alive or aoe_act.skill is None:
             return
 
         skill = aoe_act.skill
@@ -1535,7 +1576,7 @@ class CombatEngine:
         start_ctx = self.events.emit(
             EventType.AOE_START, self, action=aoe_act, targets=targets
         )
-        if start_ctx.cancelled or not aoe_act.actor.alive:
+        if self._turn_force_ended or start_ctx.cancelled or not aoe_act.actor.alive:
             aoe_act.extra["aoe_resolved"] = True
             return
 
@@ -1551,7 +1592,7 @@ class CombatEngine:
         deferred_unbreakables: List[Action] = []
 
         for tgt in targets:
-            if not tgt.alive:
+            if self._turn_force_ended or not tgt.alive:
                 continue
 
             # 多行动槽目标：只取首个仍可对抗的行动槽（若第1槽无技能/已消耗/已取消，则顺延第2槽顶上）
@@ -1691,7 +1732,7 @@ class CombatEngine:
                 )
 
         for tgt in hit_targets:
-            if not aoe_act.actor.alive:
+            if self._turn_force_ended or not aoe_act.actor.alive:
                 break
             if not tgt.alive:
                 continue
@@ -1706,6 +1747,8 @@ class CombatEngine:
                 allow_breath=True,
             )
 
+        aoe_act.extra["aoe_resolved"] = True
+        aoe_act.extra["action_resolved"] = True
         skill.on_attack_end(self, aoe_act)
         skill.on_aoe_end(self, aoe_act, hit_targets)
         self.events.emit(
@@ -1715,11 +1758,9 @@ class CombatEngine:
             aoe_roll=aoe_roll,
             hit_targets=hit_targets,
         )
-        aoe_act.extra["aoe_resolved"] = True
-        aoe_act.extra["action_resolved"] = True
 
         for deferred_act in deferred_unbreakables:
-            if self.check_victory():
+            if self._turn_force_ended or self.check_victory():
                 break
             if deferred_act.actor.alive:
                 self._resolve_unbreakable_attack(deferred_act)
@@ -1811,6 +1852,8 @@ class CombatEngine:
         )
 
     def _resolve_clash(self, act1: Action, act2: Action) -> None:
+        if self._turn_force_ended:
+            return
         if not act1.actor.alive or not act2.actor.alive:
             if act1.actor.alive and not act2.actor.alive:
                 self._resolve_unopposed(act1)
@@ -1825,7 +1868,7 @@ class CombatEngine:
         act2.skill.on_clash_start(self, act2, act1)
 
         start_ctx = self.events.emit(EventType.CLASH_START, self, action1=act1, action2=act2)
-        if start_ctx.cancelled or not act1.actor.alive or not act2.actor.alive:
+        if self._turn_force_ended or start_ctx.cancelled or not act1.actor.alive or not act2.actor.alive:
             return
 
         tie_count = 0
@@ -1840,6 +1883,8 @@ class CombatEngine:
             self.events.emit(
                 EventType.CLASH_ROLL, self, action1=act1, action2=act2, roll1=r1, roll2=r2
             )
+            if self._turn_force_ended:
+                return
 
             if r1 > r2:
                 winner_act, loser_act = act1, act2
@@ -1870,6 +1915,8 @@ class CombatEngine:
 
         loser_act.skill.on_clash_lose(self, loser_act, winner_act, lose_roll)
         winner_act.skill.on_clash_win(self, winner_act, loser_act, win_roll)
+        if self._turn_force_ended:
+            return
 
         unbreakable_act = self._build_unbreakable_action(winner_act, loser_act, from_aoe=False)
         destroyed = unbreakable_act is None
@@ -1913,14 +1960,21 @@ class CombatEngine:
             loser_action=loser_act,
             roll=win_roll,
         )
+        if self._turn_force_ended:
+            return
 
         self._execute_skill_hits(winner_act, win_roll)
 
-        if unbreakable_act is not None and unbreakable_act.actor.alive and not self.check_victory():
+        if (
+            not self._turn_force_ended
+            and unbreakable_act is not None
+            and unbreakable_act.actor.alive
+            and not self.check_victory()
+        ):
             self._resolve_unbreakable_attack(unbreakable_act)
 
     def _resolve_unbreakable_attack(self, act: Action) -> None:
-        if not act.actor.alive or act.skill is None:
+        if self._turn_force_ended or not act.actor.alive or act.skill is None:
             return
         if act.skill.is_aoe:
             tgt_names = ",".join(t.name for t in self._get_aoe_targets(act))
@@ -1933,13 +1987,15 @@ class CombatEngine:
         )
         act.skill.on_unbreakable_attack_start(self, act)
         self.events.emit(EventType.UNBREAKABLE_ATTACK_START, self, action=act)
+        if self._turn_force_ended:
+            return
         roll_val = self.roll_skill(act)
         if not self.roll_handler:
             self.log(f"  [掷骰] {act.actor.name} 不可摧毁攻击掷出 {roll_val} 点")
         self._execute_skill_hits(act, roll_val, source_type="unbreakable")
 
     def _resolve_unopposed(self, act: Action) -> None:
-        if not act.actor.alive or act.skill is None:
+        if self._turn_force_ended or not act.actor.alive or act.skill is None:
             return
         prefix = "追击" if act.is_pursuit else "单方面攻击"
         if act.skill.is_aoe:
@@ -1951,6 +2007,8 @@ class CombatEngine:
         self.log(f"[{prefix}] {act.actor.name}[{act.skill.name}] -> {tgt_names or act.actor.name}")
         act.skill.on_unopposed_start(self, act)
         self.events.emit(EventType.UNOPPOSED_ATTACK_START, self, action=act)
+        if self._turn_force_ended:
+            return
         roll_val = self.roll_skill(act)
         if not self.roll_handler:
             self.log(f"  [掷骰] {act.actor.name} 掷出 {roll_val} 点")
@@ -1961,6 +2019,8 @@ class CombatEngine:
     def _execute_skill_hits(
         self, act: Action, roll_val: int, source_type: str = "skill"
     ) -> None:
+        if self._turn_force_ended:
+            return
         assert act.skill is not None
         if act.skill.is_aoe:
             targets = self._get_aoe_targets(act)
@@ -1985,7 +2045,7 @@ class CombatEngine:
             "aoe" if (act.skill.is_aoe and source_type == "skill") else source_type
         )
         for tgt in targets:
-            if not act.actor.alive:
+            if self._turn_force_ended or not act.actor.alive:
                 break
             if not tgt.alive:
                 continue
