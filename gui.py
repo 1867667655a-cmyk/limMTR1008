@@ -91,19 +91,6 @@ _SYSTEM_LOG_PREFIXES = (
 )
 
 
-def _is_kuaidao_skill(skill: Optional[Skill]) -> bool:
-    if skill is None:
-        return False
-    name = (skill.name or "").strip()
-    sid = (skill.skill_id or "").strip().lower()
-    anim_style = str(getattr(skill, "extra_data", {}).get("anim_style", "")).lower()
-    return (
-        "快刀乱麻" in name or "快刀亂麻" in name
-        or anim_style in ("kuaidao", "skill5")
-        or sid in ("kuaidao", "kuaidao_luanma", "skill5", "s5")
-    )
-
-
 def _ease_out_cubic(t: float) -> float:
     t = max(0.0, min(1.0, t))
     return 1.0 - (1.0 - t) ** 3
@@ -1294,7 +1281,8 @@ class GameWindow:
         if hasattr(EventType, "ATTACK_END"):
             engine.events.subscribe(EventType.ATTACK_END, self._on_evt_reset_in_place, priority=900)
         engine.events.subscribe(EventType.AOE_END, self._on_evt_reset_in_place, priority=900)
-        engine.events.subscribe(EventType.TURN_END, self._on_evt_turn_end, priority=9998)
+        engine.events.subscribe(EventType.ROUND_END, self._on_evt_turn_end, priority=9998)
+        engine.events.subscribe(EventType.TURN_START, self._on_evt_turn_end, priority=-99990)
         if hasattr(EventType, "CHARACTER_SPEECH"):
             engine.events.subscribe(EventType.CHARACTER_SPEECH, self._on_evt_speech, priority=50)
 
@@ -1342,7 +1330,7 @@ class GameWindow:
         self.battle_thread = threading.Thread(target=_worker, daemon=True)
         self.battle_thread.start()
 
-    # ---- 2D 动画调度与技能编排（方案 A + 方案 B） ----
+    # ---- 2D 动画调度与通用技能编排（方案 A + 方案 B） ----
     def _trigger_anim_sync(self, kind: str, payload: Dict[str, Any]) -> None:
         self.check_abort()
         self.wait_if_paused()
@@ -1360,8 +1348,6 @@ class GameWindow:
             return [*[("clash_action", i, 0.11) for i in range(n)], ("clash", 0, 0.08)]
         if self.sprite_mgr.has_pose(char, "clash"):
             return [("clash", 0, 0.10), ("windup", 0, 0.14), ("clash", 0, 0.10)]
-        if _is_kuaidao_skill(skill):
-            return [("windup", 0, 0.14), ("idle", 0, 0.10)]
         return [("idle", 0, 0.22)]
 
     def _resolve_skill_anim_plan(self, actor: Character, skill: Optional[Skill]) -> Dict[str, Any]:
@@ -1369,6 +1355,7 @@ class GameWindow:
         cfg = self.sprite_mgr.get_skill_config(actor, skill)
         skip_approach = bool(extra.get("skip_approach", cfg.get("skip_approach", False)))
         hit_knockback = float(extra.get("hit_knockback", cfg.get("hit_knockback", 36.0)))
+        heavy_hit = bool(extra.get("heavy_hit", cfg.get("heavy_hit", hit_knockback >= 80.0)))
         custom_dir = extra.get("anim_dir") or extra.get("anim_frames") or cfg.get("frames")
 
         skill_pose, skill_files = self.sprite_mgr.resolve_skill_frames(actor, skill, custom_name=custom_dir)
@@ -1398,7 +1385,7 @@ class GameWindow:
                     "fx": str(item.get("fx", "")).lower(), "lunge": float(item.get("lunge", 0.0)),
                 })
             if norm_steps:
-                return {"mode": "steps", "steps": norm_steps, "hit_knockback": hit_knockback, "skip_approach": skip_approach}
+                return {"steps": norm_steps, "hit_knockback": hit_knockback, "heavy_hit": heavy_hit, "skip_approach": skip_approach}
 
         if skill_pose is not None and skill_files:
             n = len(skill_files)
@@ -1406,10 +1393,7 @@ class GameWindow:
                 "pose": skill_pose, "frame_idx": i, "pos": "self", "y_offset": 0.0, "dur": default_dur,
                 "knockback": 0.0, "fx": ("slash" if i == n - 1 else ""), "lunge": (24.0 if i == n - 1 else 0.0),
             } for i in range(n)]
-            return {"mode": "steps", "steps": auto_steps, "hit_knockback": hit_knockback, "skip_approach": skip_approach}
-
-        if _is_kuaidao_skill(skill) and self.sprite_mgr.has_pose(actor, "skill5_mid"):
-            return {"mode": "kuaidao", "steps": [], "hit_knockback": 140.0, "skip_approach": skip_approach}
+            return {"steps": auto_steps, "hit_knockback": hit_knockback, "heavy_hit": heavy_hit, "skip_approach": skip_approach}
 
         opt_a: List[Dict[str, Any]] = []
         if self.sprite_mgr.has_pose(actor, "windup"):
@@ -1422,17 +1406,14 @@ class GameWindow:
                               "knockback": 0.0, "fx": ("slash" if i == 0 else ""), "lunge": 30.0})
         if not opt_a:
             opt_a.append({"pose": "idle", "frame_idx": 0, "pos": "self", "y_offset": 0.0, "dur": 0.22, "knockback": 0.0, "fx": "slash", "lunge": 24.0})
-        return {"mode": "steps", "steps": opt_a, "hit_knockback": hit_knockback, "skip_approach": skip_approach}
+        return {"steps": opt_a, "hit_knockback": hit_knockback, "heavy_hit": heavy_hit, "skip_approach": skip_approach}
 
     def _trigger_skill_attack_anim(self, act: Action, target: Optional[Character]) -> None:
         plan = self._resolve_skill_anim_plan(act.actor, act.skill)
         act.extra["_anim_windup_done"] = True
         act.extra["_anim_hit_knockback"] = plan["hit_knockback"]
-        if plan["mode"] == "kuaidao" and target is not None and target is not act.actor:
-            act.extra["_is_kuaidao_anim"] = True
-            self._trigger_anim_sync("kuaidao_windup", {"attacker": act.actor, "target": target})
-        else:
-            self._trigger_anim_sync("skill_anim_seq", {"attacker": act.actor, "target": target, "steps": plan["steps"]})
+        act.extra["_anim_heavy_hit"] = plan["heavy_hit"]
+        self._trigger_anim_sync("skill_anim_seq", {"attacker": act.actor, "target": target, "steps": plan["steps"]})
 
     def _on_evt_combat_phase(self, ctx: Any) -> None:
         self.post_event("combat_phase", None)
@@ -1497,12 +1478,12 @@ class GameWindow:
         is_primary = src_type in ("skill", "aoe", "unbreakable", "pursuit")
         if is_primary:
             self.post_event("unfade_actor", {"char": dmg_ctx.target})
-        if is_primary and act is not None and act.extra.get("_is_kuaidao_anim") and not act.extra.get("_kuaidao_finish_done"):
-            act.extra["_kuaidao_finish_done"] = True
-            self._trigger_anim_sync("kuaidao_finish", {"attacker": dmg_ctx.attacker, "target": dmg_ctx.target, "damage": dmg_val})
-        elif is_primary:
             kb = float(act.extra.get("_anim_hit_knockback", 36.0)) if act else 36.0
-            self._trigger_anim_sync("hit_impact", {"attacker": dmg_ctx.attacker, "target": dmg_ctx.target, "damage": dmg_val, "source_type": src_type, "knockback": kb})
+            heavy = bool(act.extra.get("_anim_heavy_hit", kb >= 80.0)) if act else (kb >= 80.0)
+            self._trigger_anim_sync("hit_impact", {
+                "attacker": dmg_ctx.attacker, "target": dmg_ctx.target,
+                "damage": dmg_val, "source_type": src_type, "knockback": kb, "heavy": heavy,
+            })
         else:
             self.post_event("float_damage", {"target": dmg_ctx.target, "damage": dmg_val, "source_type": src_type})
 
@@ -1704,44 +1685,21 @@ class GameWindow:
             st = self._arena_actors.get(id(data["target"]))
             sa = self._arena_actors.get(id(data["attacker"])) if data.get("attacker") else None
             dmg, kb = int(data.get("damage", 0)), float(data.get("knockback", 36.0))
+            heavy = bool(data.get("heavy", kb >= 80.0))
             if st is None:
                 self._anim_event.set()
                 return
-            st["pose"], st["frame_idx"], st["shake_amp"] = ("dmg" if st["char"].alive else "retire"), 0, (18.0 if kb >= 80 else 14.0)
-            self._arena_shake_amp = 10.0 if kb >= 80 else 6.0
+            st["pose"], st["frame_idx"], st["shake_amp"] = ("dmg" if st["char"].alive else "retire"), 0, (20.0 if heavy else 14.0)
+            self._arena_shake_amp = 12.0 if heavy else 6.0
             sign = 1.0 if (sa and st["cur_x"] >= sa["cur_x"]) or not st["face_right"] else -1.0
             kb_x = max(65.0, min(cw - 65.0, st["cur_x"] + sign * kb))
-            self._spawn_damage_popup(st, dmg, data.get("source_type", "skill"))
-            self._arena_fx.append({"kind": ("kuaidao_burst" if kb >= 80 else "slash_hit"), "x": st["cur_x"], "y": st["cur_y"] - 70, "elapsed": 0.0, "duration": 0.30, "color": ACCENT_RED})
-            self._active_anim = {"kind": "hit_impact", "elapsed": 0.0, "duration": (0.36 if kb >= 80 else 0.28), "st": st, "sx": st["cur_x"], "tx": kb_x}
-
-        elif kind == "kuaidao_windup":
-            sa, st = self._arena_actors.get(id(data["attacker"])), self._arena_actors.get(id(data["target"]))
-            if not sa or not st:
-                self._anim_event.set()
-                return
-            sa["face_right"], sa["z_order"], st["z_order"] = sa["cur_x"] <= st["cur_x"], 25, 5
-            sign = 1.0 if sa["face_right"] else -1.0
-            far_x1 = max(85.0, min(cw - 85.0, max(cw * 0.81, st["cur_x"] + cw * 0.16) if sign > 0 else min(cw * 0.19, st["cur_x"] - cw * 0.16)))
-            st["pose"], st["frame_idx"], st["shake_amp"], self._arena_shake_amp = "dmg", 0, 16.0, 8.0
-            self._arena_fx.append({"kind": "clash_spark", "x": (sa["cur_x"] + st["cur_x"]) / 2.0, "y": st["cur_y"] - 70, "elapsed": 0.0, "duration": 0.30, "color": ACCENT_GOLD})
-            self._active_anim = {"kind": "kuaidao_windup", "elapsed": 0.0, "duration": 1.12, "phase": 1, "sa": sa, "st": st, "sign": sign,
-                                 "sa_start_x": sa["cur_x"], "sa_start_y": sa["cur_y"],
-                                 "ground_y": float(st.get("ground_y", st["cur_y"])),
-                                 "st_start_x": st["cur_x"], "far_x1": far_x1}
-
-        elif kind == "kuaidao_finish":
-            sa = self._arena_actors.get(id(data["attacker"])) if data.get("attacker") else None
-            st, dmg = self._arena_actors.get(id(data["target"])), int(data.get("damage", 0))
-            if st is None:
-                self._anim_event.set()
-                return
-            sign = 1.0 if (sa and st["cur_x"] >= sa["cur_x"]) or not st["face_right"] else -1.0
-            far_x2 = max(65.0, min(cw - 65.0, st["cur_x"] + sign * cw * 0.12))
-            st["pose"], st["frame_idx"], st["shake_amp"], self._arena_shake_amp = ("dmg" if st["char"].alive else "retire"), 0, 22.0, 13.0
-            self._spawn_damage_popup(st, dmg, "kuaidao")
-            self._arena_fx.append({"kind": "kuaidao_burst", "x": st["cur_x"], "y": st["cur_y"] - 75, "elapsed": 0.0, "duration": 0.38, "color": ACCENT_GOLD})
-            self._active_anim = {"kind": "kuaidao_finish", "elapsed": 0.0, "duration": 0.44, "st": st, "sx": st["cur_x"], "tx": far_x2}
+            self._spawn_damage_popup(st, dmg, data.get("source_type", "skill"), heavy=heavy)
+            self._arena_fx.append({
+                "kind": ("heavy_burst" if heavy else "slash_hit"),
+                "x": st["cur_x"], "y": st["cur_y"] - 72, "elapsed": 0.0,
+                "duration": (0.36 if heavy else 0.28), "color": (ACCENT_GOLD if heavy else ACCENT_RED),
+            })
+            self._active_anim = {"kind": "hit_impact", "elapsed": 0.0, "duration": (0.42 if heavy else 0.28), "st": st, "sx": st["cur_x"], "tx": kb_x}
         else:
             self._anim_event.set()
 
@@ -1813,6 +1771,8 @@ class GameWindow:
                     cur_idx, s_start, s_end, s_info = idx, a, b, info
                     break
             if cur_idx > anim["active_idx"]:
+                if anim["kb_active"] and st is not None:
+                    st["cur_x"] = anim["kb_tx"]
                 anim["active_idx"] = cur_idx
                 sa["pose"], sa["frame_idx"] = s_info["pose"], s_info["frame_idx"]
                 pos, y_off = s_info.get("pos", "self"), float(s_info.get("y_offset", 0.0))
@@ -1822,7 +1782,7 @@ class GameWindow:
                 elif pos in ("mid", "mid_top") and st is not None:
                     tgt_x = (anim["sa_base_x"] + st["cur_x"]) / 2.0
                     ground_plane = min(anim["sa_base_ground"], float(st.get("ground_y", st["cur_y"])))
-                    tgt_y = (max(95.0, ground_plane - ch * 0.23) + y_off) if pos == "mid_top" else (ground_plane + y_off)
+                    tgt_y = (max(ch * 0.28, ground_plane - ch * 0.18) + y_off) if pos == "mid_top" else (ground_plane + y_off)
                 elif pos in ("enemy", "target") and st is not None and st is not sa:
                     tgt_x = max(75.0, min(cw - 75.0, st["cur_x"] - sign * 28.0))
                     ground_plane = float(st.get("ground_y", st["cur_y"]))
@@ -1831,21 +1791,27 @@ class GameWindow:
                     tgt_y = ground_plane + y_off
 
                 if pos in ("mid", "mid_top", "enemy", "target"):
-                    self._arena_fx.append({"kind": "dash_line", "x0": sa["cur_x"], "y0": sa["cur_y"] - 50, "x1": tgt_x, "y1": tgt_y - 50, "elapsed": 0.0, "duration": 0.26, "color": ACCENT_GOLD})
+                    d_col = ACCENT_RED if s_info.get("fx") == "burst" else ACCENT_GOLD
+                    self._arena_fx.append({"kind": "dash_line", "x0": sa["cur_x"], "y0": sa["cur_y"] - 50, "x1": tgt_x, "y1": tgt_y - 50, "elapsed": 0.0, "duration": 0.28, "color": d_col})
                 sa["cur_x"], sa["cur_y"], sa["ground_y"] = tgt_x, tgt_y, ground_plane
                 anim["lunge_sx"], anim["lunge_tx"] = tgt_x, tgt_x + sign * float(s_info.get("lunge", 0.0))
                 anim["step_s"], anim["step_e"] = s_start, s_end
                 kb_dist = float(s_info.get("knockback", 0.0))
                 if kb_dist > 0 and st is not None and st is not sa:
-                    st["pose"], st["frame_idx"], st["shake_amp"], self._arena_shake_amp = "dmg", 0, 15.0, 7.0
+                    st["pose"], st["frame_idx"], st["shake_amp"], self._arena_shake_amp = "dmg", 0, 16.0, 8.0
                     anim["kb_sx"], anim["kb_tx"] = st["cur_x"], max(75.0, min(cw - 75.0, st["cur_x"] + sign * kb_dist))
                     anim["kb_s"], anim["kb_e"], anim["kb_active"] = s_start, s_end, True
                 else:
                     anim["kb_active"] = False
                 if s_info.get("fx"):
                     fxt = st if (st is not None and st is not sa) else sa
-                    fxk = "kuaidao_burst" if s_info["fx"] == "burst" else ("clash_spark" if s_info["fx"] == "spark" else "slash_hit")
-                    self._arena_fx.append({"kind": fxk, "x": fxt["cur_x"], "y": fxt["cur_y"] - 72, "elapsed": 0.0, "duration": 0.28, "color": ACCENT_GOLD})
+                    if s_info["fx"] == "spark" and st is not None:
+                        fx_x, fx_y, fxk, fxc = (sa["cur_x"] + st["cur_x"]) / 2.0, st["cur_y"] - 70, "clash_spark", ACCENT_GOLD
+                    elif s_info["fx"] == "burst":
+                        fx_x, fx_y, fxk, fxc = fxt["cur_x"], fxt["cur_y"] - 72, "heavy_burst", ACCENT_RED
+                    else:
+                        fx_x, fx_y, fxk, fxc = fxt["cur_x"], fxt["cur_y"] - 72, "slash_hit", ACCENT_GOLD
+                    self._arena_fx.append({"kind": fxk, "x": fx_x, "y": fx_y, "elapsed": 0.0, "duration": 0.30, "color": fxc})
 
             sub_p = _ease_out_cubic((t - anim["step_s"]) / max(0.01, anim["step_e"] - anim["step_s"]))
             sa["cur_x"] = anim["lunge_sx"] + (anim["lunge_tx"] - anim["lunge_sx"]) * sub_p
@@ -1858,7 +1824,7 @@ class GameWindow:
                 self._active_anim = None
                 self._anim_event.set()
 
-        elif kind in ("hit_impact", "kuaidao_finish"):
+        elif kind == "hit_impact":
             k, st = _ease_out_cubic(t / dur), anim["st"]
             st["cur_x"] = anim["sx"] + (anim["tx"] - anim["sx"]) * k
             if t >= dur:
@@ -1868,38 +1834,12 @@ class GameWindow:
                 self._active_anim = None
                 self._anim_event.set()
 
-        elif kind == "kuaidao_windup":
-            sa, st, sign = anim["sa"], anim["st"], anim["sign"]
-            cw, ch = max(640, self.arena_canvas.winfo_width()), max(320, self.arena_canvas.winfo_height())
-            if t < 0.34:
-                st["cur_x"] = anim["st_start_x"] + (anim["far_x1"] - anim["st_start_x"]) * _ease_out_cubic(t / 0.34)
-            elif t < 0.74:
-                st["cur_x"] = anim["far_x1"]
-                if anim["phase"] < 2:
-                    anim["phase"] = 2
-                    sa["pose"], sa["frame_idx"] = "skill5_mid", 0
-                    mx, gy = (anim["sa_start_x"] + anim["far_x1"]) / 2.0, anim["ground_y"]
-                    uy = max(95.0, min(anim["sa_start_y"], st["cur_y"]) - ch * 0.23)
-                    self._arena_fx.append({"kind": "dash_line", "x0": sa["cur_x"], "y0": sa["cur_y"] - 60, "x1": mx, "y1": uy - 35, "elapsed": 0.0, "duration": 0.32, "color": ACCENT_GOLD})
-                    sa["cur_x"], sa["cur_y"], sa["ground_y"] = mx, uy, gy
-            else:
-                if anim["phase"] < 3:
-                    anim["phase"] = 3
-                    sa["pose"], sa["frame_idx"] = "skill5_finisher", 0
-                    tx, ty = max(75.0, min(cw - 75.0, st["cur_x"] - sign * 28.0)), st["cur_y"]
-                    self._arena_fx.append({"kind": "dash_line", "x0": sa["cur_x"], "y0": sa["cur_y"] - 40, "x1": tx, "y1": ty - 55, "elapsed": 0.0, "duration": 0.30, "color": ACCENT_RED})
-                    self._arena_fx.append({"kind": "kuaidao_burst", "x": st["cur_x"], "y": st["cur_y"] - 70, "elapsed": 0.0, "duration": 0.34, "color": ACCENT_RED})
-                    sa["cur_x"], sa["cur_y"], sa["ground_y"] = tx, ty, ty
-            if t >= dur:
-                self._active_anim = None
-                self._anim_event.set()
-
-    def _spawn_damage_popup(self, st: Dict[str, Any], dmg: int, source_type: str) -> None:
-        col = ACCENT_GOLD if source_type == "kuaidao" else (ACCENT_PURPLE if source_type.startswith("dot") else ACCENT_RED)
+    def _spawn_damage_popup(self, st: Dict[str, Any], dmg: int, source_type: str, heavy: bool = False) -> None:
+        col = ACCENT_GOLD if heavy else (ACCENT_PURPLE if source_type.startswith("dot") else ACCENT_RED)
         self._arena_fx.append({
-            "kind": "float_text", "text": f"{'暴击重创 ' if source_type == 'kuaidao' else ''}-{dmg}",
+            "kind": "float_text", "text": f"{'暴击重创 ' if heavy else ''}-{dmg}",
             "x": st["cur_x"] + (14 if not st["face_right"] else -14), "y": st["cur_y"] - 140,
-            "elapsed": 0.0, "duration": 0.95, "color": col, "big": source_type == "kuaidao",
+            "elapsed": 0.0, "duration": 0.95, "color": col, "big": heavy,
         })
 
     def _draw_arena(self) -> None:
@@ -1961,10 +1901,9 @@ class GameWindow:
             )
             if res is not None:
                 photo, pw, ph = res
-                cv.create_image(dx, dy, image=photo, anchor=(tk.CENTER if pose == "skill5_mid" else tk.S))
+                cv.create_image(dx, dy, image=photo, anchor=tk.S)
                 setattr(cv, f"_spr_{id(c)}", photo)
-                head_y = dy - (ph * 0.5 if pose == "skill5_mid" else ph)
-                bx0, bx1 = dx - pw * 0.5, dx + pw * 0.5
+                head_y, bx0, bx1 = dy - ph, dx - pw * 0.5, dx + pw * 0.5
             else:
                 pw, ph = 90, int(base_h * 0.72)
                 cv.create_rectangle(dx - pw / 2, dy - ph, dx + pw / 2, dy,
@@ -2019,11 +1958,11 @@ class GameWindow:
                 fy, fs = fx["y"] - 42.0 * p, (18 if fx.get("big") else 14)
                 cv.create_text(fx["x"] + 1, fy + 1, text=fx["text"], fill="#000", font=(FONT_NAME, fs, "bold"))
                 cv.create_text(fx["x"], fy, text=fx["text"], fill=fx["color"], font=(FONT_NAME, fs, "bold"))
-            elif fk in ("slash_hit", "clash_spark", "kuaidao_burst"):
-                r, x0, y0, wl = ((18.0 + 48.0 * p) if fk != "kuaidao_burst" else (24.0 + 78.0 * p)), fx["x"], fx["y"], max(1, int(4 * (1 - p)))
+            elif fk in ("slash_hit", "clash_spark", "heavy_burst"):
+                r, x0, y0, wl = ((18.0 + 48.0 * p) if fk != "heavy_burst" else (24.0 + 78.0 * p)), fx["x"], fx["y"], max(1, int(4 * (1 - p)))
                 cv.create_oval(x0 - r, y0 - r * 0.55, x0 + r, y0 + r * 0.55, outline=fx["color"], width=wl)
                 cv.create_line(x0 - r * 1.1, y0 - r * 0.6, x0 + r * 1.1, y0 + r * 0.6, fill=fx["color"], width=max(1, int(5 * (1 - p))))
-                if fk == "kuaidao_burst":
+                if fk == "heavy_burst":
                     cv.create_line(x0 - r * 1.1, y0 + r * 0.6, x0 + r * 1.1, y0 - r * 0.6, fill="#FFF", width=wl)
             elif fk == "dash_line":
                 cv.create_line(fx["x0"], fx["y0"], fx["x1"], fx["y1"], fill=fx["color"], width=max(1, int(4 * (1 - p))), dash=(6, 4))
