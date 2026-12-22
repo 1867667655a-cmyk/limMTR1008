@@ -90,6 +90,24 @@ class CombatEngine:
         if self.logger:
             self.logger(msg)
 
+    def say(
+        self,
+        speaker: Optional[Character],
+        text: str,
+        log: bool = True,
+    ) -> None:
+        if speaker is not None:
+            self.events.emit(
+                EventType.CHARACTER_SPEECH,
+                self,
+                speaker=speaker,
+                text=text,
+            )
+            if log:
+                self.log(f"[{speaker.name}] {text}")
+        elif log:
+            self.log(text)
+
     def toggle_auto_roll(self, enabled: Optional[bool] = None) -> bool:
         self.auto_roll = (not self.auto_roll) if enabled is None else bool(enabled)
         self.events.emit(EventType.AUTO_ROLL_TOGGLED, self, auto_roll=self.auto_roll)
@@ -1595,7 +1613,6 @@ class CombatEngine:
             if self._turn_force_ended or not tgt.alive:
                 continue
 
-            # 多行动槽目标：只取首个仍可对抗的行动槽（若第1槽无技能/已消耗/已取消，则顺延第2槽顶上）
             candidate_actions: List[Action] = []
             for a in self.current_turn_selections:
                 if a.actor is not tgt or a is aoe_act or a.skill is None:
@@ -2062,3 +2079,9 @@ class CombatEngine:
 
         act.extra["action_resolved"] = True
         act.skill.on_attack_end(self, act)
+        self.events.emit(
+            EventType.ATTACK_END,
+            self,
+            action=act,
+            source_type=final_source,
+        )
