@@ -1014,7 +1014,7 @@ class LaSangreSkill(Skill):
 
 
 # ==============================================================================
-# 阶段切换与牌库调度
+# 阶段切换与牌库/BGM调度
 # ==============================================================================
 
 def _equip_ferris_deck(char: Character, refill_now: bool = True) -> None:
@@ -1034,17 +1034,58 @@ def _equip_phase2_deck(char: Character, refill_now: bool = True) -> None:
         char.refill_skills()
 
 
+def _get_desired_bgm_id(
+    char: Character, has_fw_override: Optional[bool] = None
+) -> Optional[str]:
+    gain_count = int(char.custom_state.get("ferris_gain_count", 0))
+    has_fw = has_ferris_wheel(char) if has_fw_override is None else has_fw_override
+
+    if gain_count <= 0:
+        return None
+    if gain_count == 1:
+        return "hero-1-1" if has_fw else "hero-1-2"
+    if gain_count == 2:
+        return "hero-2-1" if has_fw else "hero-2-2"
+    return "hero-3"
+
+
+def _prepare_own_bgm_switch(char: Character, has_fw: bool) -> None:
+    """
+    自身阶段变化导致 BGM 曲目切换时，将新旧曲目进度归零（自身切换不继承时间戳）；
+    若 desired_id 未变（如第3次之后），则不重置进度。
+    """
+    old_id = char.custom_state.get("active_bgm_id")
+    new_id = _get_desired_bgm_id(char, has_fw_override=has_fw)
+    if new_id != old_id:
+        for tr in getattr(char, "bgm_tracks", []):
+            if tr.track_id in (old_id, new_id):
+                tr.progress_sec = 0.0
+    char.custom_state["active_bgm_id"] = new_id
+
+
+def _update_bgm_state(engine: Any, char: Character) -> None:
+    desired_id = _get_desired_bgm_id(char)
+    old_id = char.custom_state.get("active_bgm_id")
+    if desired_id != old_id:
+        for tr in getattr(char, "bgm_tracks", []):
+            if tr.track_id in (old_id, desired_id):
+                tr.progress_sec = 0.0
+        char.custom_state["active_bgm_id"] = desired_id
+    engine.bgm.evaluate(reason=f"{char.name} BGM状态更新({desired_id})")
+
+
 def _grant_ferris_wheel(engine: Any, char: Character, reason: str) -> None:
     if not char.alive:
         return
     if not has_ferris_wheel(char):
         count = int(char.custom_state.get("ferris_gain_count", 0)) + 1
         char.custom_state["ferris_gain_count"] = count
+        _prepare_own_bgm_switch(char, has_fw=True)
         engine.apply_status(char, FerrisWheelStatus(stacks=1), source=char)
         _equip_ferris_deck(char, refill_now=True)
         char.custom_state["round_used_actions"] = []
         engine.log(f"[摩天轮] {char.name} 第 {count} 次获得【摩天轮】({reason})，牌库切换为摩天轮技能组！")
-        _update_bgm_state(engine, char, reset_timestamp=True)
+        _update_bgm_state(engine, char)
 
 
 def _remove_ferris_wheel(engine: Any, char: Character, reason: str) -> None:
@@ -1052,6 +1093,7 @@ def _remove_ferris_wheel(engine: Any, char: Character, reason: str) -> None:
         return
     loss_count = int(char.custom_state.get("ferris_loss_count", 0)) + 1
     char.custom_state["ferris_loss_count"] = loss_count
+    _prepare_own_bgm_switch(char, has_fw=False)
     engine.remove_status(char, "摩天轮")
     engine.log(f"[摩天轮] {char.name} 第 {loss_count} 次失去【摩天轮】({reason})！")
 
@@ -1063,31 +1105,7 @@ def _remove_ferris_wheel(engine: Any, char: Character, reason: str) -> None:
     _sync_progenitor_status(engine, char)
     _equip_phase2_deck(char, refill_now=True)
     sync_bleed_floor_with_never_ending(engine, char)
-    _update_bgm_state(engine, char, reset_timestamp=True)
-
-
-def _update_bgm_state(engine: Any, char: Character, reset_timestamp: bool = False) -> None:
-    gain_count = int(char.custom_state.get("ferris_gain_count", 0))
-    has_fw = has_ferris_wheel(char)
-
-    if gain_count <= 0:
-        desired_id = None
-    elif gain_count == 1:
-        desired_id = "hero-1-1" if has_fw else "hero-1-2"
-    elif gain_count == 2:
-        desired_id = "hero-2-1"
-    else:
-        desired_id = "hero-3"
-
-    old_id = char.custom_state.get("active_bgm_id")
-    char.custom_state["active_bgm_id"] = desired_id
-
-    if reset_timestamp and desired_id and desired_id != old_id:
-        for tr in getattr(char, "bgm_tracks", []):
-            if tr.track_id == desired_id:
-                tr.progress_sec = 0.0
-
-    engine.bgm.evaluate(reason=f"{char.name} BGM状态更新({desired_id})")
+    _update_bgm_state(engine, char)
 
 
 # ==============================================================================
@@ -1164,13 +1182,6 @@ class BloodfiendCorePassive(Passive):
         self.bind(engine, EventType.BEFORE_TAKE_DAMAGE, self._on_before_take_damage_threshold, priority=999)
         self.bind(engine, EventType.AFTER_TAKE_DAMAGE, self._on_after_take_damage, priority=10)
         self.bind(engine, EventType.CHARACTER_DEATH, self._on_character_death, priority=-10)
-        self.bind(engine, EventType.BGM_CHANGED, self._on_bgm_changed, priority=0)
-
-    def _on_bgm_changed(self, ctx: EventContext) -> None:
-        new_tr = ctx.data.get("new_track")
-        if new_tr is not None and new_tr.owner is self.owner:
-            if ctx.data.get("old_track") is not new_tr:
-                new_tr.progress_sec = 0.0
 
     def _on_bloodfeast_consumed(self, engine: Any, owner: Character, consumed: int) -> None:
         if not owner.alive or not is_in_phase2(owner) or consumed <= 0:
@@ -1860,38 +1871,53 @@ class BloodfiendCorePassive(Passive):
 def create_character(team: str = "P1", **kwargs: Any) -> Character:
     char_id = kwargs.pop("char_id", "don_quixote")
     name = kwargs.pop("name", "堂吉诃德")
+    action_slots = kwargs.pop("action_slots", 1)
+    is_neutral = kwargs.pop("is_neutral", None)
 
     bgm_tracks = [
         BGMTrack(
             track_id="hero-1-1",
             title="hero-1-1",
+            file_path="hero-1-1.wav",
             condition=lambda eng, tr: (
                 tr.owner is not None
-                and tr.owner.custom_state.get("active_bgm_id") == "hero-1-1"
+                and _get_desired_bgm_id(tr.owner) == "hero-1-1"
             ),
         ),
         BGMTrack(
             track_id="hero-1-2",
             title="hero-1-2",
+            file_path="hero-1-2.wav",
             condition=lambda eng, tr: (
                 tr.owner is not None
-                and tr.owner.custom_state.get("active_bgm_id") == "hero-1-2"
+                and _get_desired_bgm_id(tr.owner) == "hero-1-2"
             ),
         ),
         BGMTrack(
             track_id="hero-2-1",
             title="hero-2-1",
+            file_path="hero-2-1.wav",
             condition=lambda eng, tr: (
                 tr.owner is not None
-                and tr.owner.custom_state.get("active_bgm_id") == "hero-2-1"
+                and _get_desired_bgm_id(tr.owner) == "hero-2-1"
+            ),
+        ),
+        BGMTrack(
+            track_id="hero-2-2",
+            title="hero-2-2",
+            file_path="hero-2-2.wav",
+            condition=lambda eng, tr: (
+                tr.owner is not None
+                and _get_desired_bgm_id(tr.owner) == "hero-2-2"
             ),
         ),
         BGMTrack(
             track_id="hero-3",
             title="hero-3",
+            file_path="hero-3.wav",
             condition=lambda eng, tr: (
                 tr.owner is not None
-                and tr.owner.custom_state.get("active_bgm_id") == "hero-3"
+                and _get_desired_bgm_id(tr.owner) == "hero-3"
             ),
         ),
     ]
@@ -1907,7 +1933,8 @@ def create_character(team: str = "P1", **kwargs: Any) -> Character:
             (UnendingParadeSkill(), 2),
         ],
         passives=[BloodfiendCorePassive()],
-        action_slots=1,
+        action_slots=action_slots,
+        is_neutral=is_neutral,
         bgm_tracks=bgm_tracks,
         extra_skills=[
             HungerSkill(),
