@@ -21,3 +21,4 @@ windup.png（起手）
 attack.png（攻击）
 dmg.png（受击）
 retire.png（阵亡）
+改了GUI和sprites.py 12月25日
