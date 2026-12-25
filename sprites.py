@@ -22,7 +22,7 @@ except ImportError:
 IMAGE_EXTS = (".png", ".webp", ".jpg", ".jpeg", ".bmp", ".gif")
 TK_EXTS = (".png", ".gif", ".ppm", ".pgm")
 
-# 方案 A 统一语义命名 + 兼容雷横原本的 Skill2 / Skill5 命名
+# 方案 A 统一语义命名 + 兼容 Skill2 / Skill5 命名
 POSE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "idle": ("idle", "wait", "stand", "default", "ready", "0", "1"),
     "move": ("move", "dash", "approach", "run", "move/move"),
@@ -44,6 +44,7 @@ POSE_COMPAT_MAP: Dict[str, str] = {
 RESERVED_POSE_DIRS = {
     "move", "dmg", "retire", "clash", "clash_action", "clash_act",
     "windup", "attack", "atk", "skill2", "skill5", "skills",
+    "statuses", "status", "effects", "effect", "icons",
 }
 
 POSE_BOX_RATIOS: Dict[str, Tuple[float, float]] = {
@@ -120,6 +121,8 @@ class CharacterSpritePack:
                 if not p.is_file() or p.suffix.lower() not in supported:
                     continue
                 rel_posix = p.relative_to(self.sprite_dir).with_suffix("").as_posix().lower()
+                if rel_posix.startswith(("statuses/", "status/", "effects/", "effect/", "icons/")):
+                    continue
                 stem = p.stem.lower()
                 indexed.setdefault(rel_posix, p)
                 indexed.setdefault(stem, p)
@@ -222,7 +225,7 @@ class CharacterSpritePack:
 
 
 class SpriteManager:
-    """统一管理 2D 动作加载、透明裁边、镜像、统一缩放比例与技能文件夹"""
+    """统一管理 2D 动作加载、透明裁边、镜像、统一缩放比例、技能文件夹与运镜缩放缓存"""
 
     def __init__(self, root_dir: Path, char_dir: Path, portrait_dir: Path):
         self.root_dir = root_dir
@@ -230,11 +233,13 @@ class SpriteManager:
         self.portrait_dir = portrait_dir
         self._packs: Dict[int, CharacterSpritePack] = {}
         self._photo_cache: Dict[Any, Tuple[Any, int, int]] = {}
+        self._src_rgba_cache: Dict[Any, Tuple[Any, float]] = {}
         self._gif_cache: Dict[str, List[Any]] = {}
 
     def clear(self) -> None:
         self._packs.clear()
         self._photo_cache.clear()
+        self._src_rgba_cache.clear()
         self._gif_cache.clear()
 
     def _find_sprite_dir(self, char: Any, source_file: Optional[Path]) -> Optional[Path]:
@@ -251,7 +256,7 @@ class SpriteManager:
         if isinstance(cstate, dict) and cstate.get("_orig_name"):
             names.append(str(cstate["_orig_name"]))
         if getattr(char, "name", None):
-            clean = re.sub(r"#\d+\(P\d+\)$", "", str(char.name))
+            clean = re.sub(r"#\d+\((P\d+|中立)\)$", "", str(char.name))
             names.append(clean)
             names.append(str(char.name))
         if source_file is not None:
@@ -259,7 +264,7 @@ class SpriteManager:
             names.append(f"{source_file.stem}_sprites")
         cid = getattr(char, "char_id", "") or ""
         if cid:
-            base_cid = re.sub(r"_(P\d+)(_\d+)?$", "", cid)
+            base_cid = re.sub(r"_(P\d+|中立)(_\d+)?$", "", cid)
             names.append(base_cid)
             names.append(cid)
 
@@ -372,49 +377,10 @@ class SpriteManager:
                 return val
         return 0
 
-    def _process_pil_frame(
-        self, img: Any, max_w: int, max_h: int, base_height: int,
-        uniform_scale: Optional[float], need_flip: bool, dimmed: bool, alpha_scale: float = 1.0,
-    ) -> Optional[Tuple[Any, int, int]]:
-        img = img.convert("RGBA")
-        bbox = img.getchannel("A").getbbox()
-        if bbox is not None:
-            img = img.crop(bbox)
-        if need_flip:
-            img = ImageOps.mirror(img)
-
-        alpha_scale = max(0.05, min(1.0, float(alpha_scale)))
-        if dimmed or alpha_scale < 0.99:
-            r, g, b, a = img.split()
-            if dimmed:
-                r = r.point(lambda v: int(v * 0.45))
-                g = g.point(lambda v: int(v * 0.45))
-                b = b.point(lambda v: int(v * 0.45))
-                a = a.point(lambda v: int(v * 0.85 * alpha_scale))
-            else:
-                a = a.point(lambda v: int(v * alpha_scale))
-            img = Image.merge("RGBA", (r, g, b, a))
-
-        iw, ih = img.size
-        if iw <= 0 or ih <= 0:
-            return None
-
-        if uniform_scale is not None:
-            nw, nh = max(1, int(round(iw * uniform_scale))), max(1, int(round(ih * uniform_scale)))
-            max_safe_w, max_safe_h = max(64, int(base_height * 2.50)), max(64, int(base_height * 1.90))
-            if nw > max_safe_w or nh > max_safe_h:
-                clamp = min(max_safe_w / nw, max_safe_h / nh)
-                nw, nh = max(1, int(round(nw * clamp))), max(1, int(round(nh * clamp)))
-        else:
-            scale = min(max_w / iw, max_h / ih)
-            nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
-
-        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-        return ImageTk.PhotoImage(img.resize((nw, nh), resample)), nw, nh
-
     def get_pose_photo(
         self, char: Any, pose: str, face_right: bool, base_height: int,
         dimmed: bool = False, frame_idx: int = 0, alpha_scale: float = 1.0,
+        fast: bool = False,
     ) -> Optional[Tuple[Any, int, int]]:
         pack = self._packs.get(id(char))
         if pack is None:
@@ -445,12 +411,12 @@ class SpriteManager:
         need_flip = (face_right and pack.native_facing == "left") or (not face_right and pack.native_facing == "right")
 
         gif_sub_idx = 0
-        if _HAS_PIL and Image is not None and resolved.suffix.lower() == ".gif":
+        if _HAS_PIL and Image is not None and ImageSequence is not None and resolved.suffix.lower() == ".gif":
             gif_key = str(resolved)
             if gif_key not in self._gif_cache:
                 try:
                     with Image.open(resolved) as gim:
-                        self._gif_cache[gif_key] = [f.copy() for f in ImageSequence.Iterator(gim)]
+                        self._gif_cache[gif_key] = [f.convert("RGBA") for f in ImageSequence.Iterator(gim)]
                 except Exception:
                     self._gif_cache[gif_key] = []
             gif_frames = self._gif_cache[gif_key]
@@ -458,25 +424,73 @@ class SpriteManager:
                 gif_sub_idx = frame_idx % len(gif_frames)
 
         alpha_q = round(max(0.05, min(1.0, float(alpha_scale))), 2)
-        key = (str(resolved), norm, mtime, gif_sub_idx, base_height, need_flip, dimmed, alpha_q)
+        key = (str(resolved), norm, mtime, gif_sub_idx, base_height, need_flip, dimmed, alpha_q, bool(fast))
         if key in self._photo_cache:
             return self._photo_cache[key]
 
         try:
             if _HAS_PIL and Image is not None and ImageTk is not None and ImageOps is not None:
-                if resolved.suffix.lower() == ".gif" and self._gif_cache.get(str(resolved)):
-                    res = self._process_pil_frame(
-                        self._gif_cache[str(resolved)][gif_sub_idx],
-                        max_w, max_h, base_height, uniform_scale, need_flip, dimmed, alpha_scale=alpha_q,
-                    )
-                else:
-                    with Image.open(resolved) as im:
-                        res = self._process_pil_frame(
-                            im, max_w, max_h, base_height, uniform_scale, need_flip, dimmed, alpha_scale=alpha_q,
+                src_key = (str(resolved), mtime, gif_sub_idx, need_flip, dimmed, alpha_q)
+                if src_key not in self._src_rgba_cache:
+                    if resolved.suffix.lower() == ".gif" and self._gif_cache.get(str(resolved)):
+                        raw_im = self._gif_cache[str(resolved)][gif_sub_idx].convert("RGBA")
+                    else:
+                        with Image.open(resolved) as im:
+                            raw_im = im.convert("RGBA")
+                    bbox = raw_im.getchannel("A").getbbox()
+                    if bbox is not None:
+                        raw_im = raw_im.crop(bbox)
+                    if need_flip:
+                        raw_im = ImageOps.mirror(raw_im)
+                    if dimmed or alpha_q < 0.99:
+                        r_c, g_c, b_c, a_c = raw_im.split()
+                        if dimmed:
+                            r_c = r_c.point(lambda v: int(v * 0.45))
+                            g_c = g_c.point(lambda v: int(v * 0.45))
+                            b_c = b_c.point(lambda v: int(v * 0.45))
+                            a_c = a_c.point(lambda v: int(v * 0.85 * alpha_q))
+                        else:
+                            a_c = a_c.point(lambda v: int(v * alpha_q))
+                        raw_im = Image.merge("RGBA", (r_c, g_c, b_c, a_c))
+
+                    # 预降采样超大图（保留原比例换算系数），极大加速缩放时帧率
+                    src_pre_scale = 1.0
+                    max_src_dim = 720
+                    if raw_im.width > max_src_dim or raw_im.height > max_src_dim:
+                        src_pre_scale = max_src_dim / max(raw_im.width, raw_im.height)
+                        res0 = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                        raw_im = raw_im.resize(
+                            (max(1, int(round(raw_im.width * src_pre_scale))), max(1, int(round(raw_im.height * src_pre_scale)))),
+                            res0,
                         )
-                if res is None:
+
+                    while len(self._src_rgba_cache) >= 300:
+                        self._src_rgba_cache.pop(next(iter(self._src_rgba_cache)))
+                    self._src_rgba_cache[src_key] = (raw_im, src_pre_scale)
+
+                src_rgba, src_pre_scale = self._src_rgba_cache[src_key]
+                iw, ih = src_rgba.size
+                if iw <= 0 or ih <= 0:
                     return None
-                photo, nw, nh = res
+                orig_iw = iw / src_pre_scale
+                orig_ih = ih / src_pre_scale
+                if uniform_scale is not None:
+                    nw = max(1, int(round(orig_iw * uniform_scale)))
+                    nh = max(1, int(round(orig_ih * uniform_scale)))
+                    msw, msh = max(64, int(base_height * 2.50)), max(64, int(base_height * 1.90))
+                    if nw > msw or nh > msh:
+                        cl = min(msw / nw, msh / nh)
+                        nw, nh = max(1, int(round(nw * cl))), max(1, int(round(nh * cl)))
+                else:
+                    sc = min(max_w / orig_iw, max_h / orig_ih)
+                    nw, nh = max(1, int(orig_iw * sc)), max(1, int(orig_ih * sc))
+
+                res_attr = getattr(Image, "Resampling", Image)
+                if fast:
+                    res_a = getattr(res_attr, "BILINEAR", Image.BILINEAR)
+                else:
+                    res_a = getattr(res_attr, "LANCZOS", Image.BICUBIC)
+                photo = ImageTk.PhotoImage(src_rgba.resize((nw, nh), res_a))
             else:
                 img = tk.PhotoImage(file=str(resolved))
                 iw, ih = img.width(), img.height()
@@ -486,8 +500,8 @@ class SpriteManager:
                 photo = img
                 nw, nh = img.width(), img.height()
 
-            if len(self._photo_cache) > 500:
-                self._photo_cache.clear()
+            while len(self._photo_cache) >= 1200:
+                self._photo_cache.pop(next(iter(self._photo_cache)))
             self._photo_cache[key] = (photo, nw, nh)
             return photo, nw, nh
         except Exception:
