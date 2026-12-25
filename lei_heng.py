@@ -290,8 +290,6 @@ def grant_tiger_ammo_up_to(
     engine: "CombatEngine", char: Character, target_amount: int = 12
 ) -> None:
     """补充或获得虎标弹至 target_amount 发；新增 0 发也算作一次获得"""
-    if not char.alive:
-        return
     curr = char.get_status_stacks("虎标弹")
     add = max(0, target_amount - curr)
     if add > 0:
