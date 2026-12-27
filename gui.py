@@ -167,7 +167,7 @@ class _ScopedStdout:
 
 
 class GUIRollHandler:
-    """GUI 交互式硬币投掷处理器（支持拼点双人同时捕获取值并同步播报）"""
+    """GUI 交互式硬币投掷处理器（支持拼点双人捕获与单方面攻击头顶抛币）"""
 
     def __init__(self, app: "GameWindow", auto_delay: float = 0.16):
         self.app = app
@@ -189,20 +189,15 @@ class GUIRollHandler:
 
         if self.app._clash_capture_active:
             self.app._clash_active_capture = {
-                "actor": actor,
-                "skill": skill,
-                "base_power": int(base_power),
-                "total_coins": int(total_coins),
-                "coins_meta": coins_meta,
-                "results": [],
-                "final_total": int(base_power),
+                "actor": actor, "skill": skill, "base_power": int(base_power),
+                "total_coins": int(total_coins), "coins_meta": coins_meta,
+                "results": [], "final_total": int(base_power),
             }
             return
 
-        self.app.post_event("roll_begin", {
-            "actor": actor.name, "team": _char_team_tag(actor), "skill": skill.name,
-            "formula": skill.format_formula(), "base_power": base_power,
-            "total_coins": total_coins, "coins_meta": coins_meta,
+        self.app.post_event("solo_hud_begin", {
+            "actor": actor, "skill": skill, "base_power": int(base_power),
+            "total_coins": int(total_coins), "coins_meta": coins_meta,
         })
         mode_str = "开启" if engine.auto_roll else "关闭"
         if total_coins == 0:
@@ -217,9 +212,9 @@ class GUIRollHandler:
             return
         if engine.auto_roll:
             try:
-                delay = max(0.0, float(self.app.delay_var.get()))
+                delay = max(0.06, float(self.app.delay_var.get()))
             except Exception:
-                delay = max(0.0, self.auto_delay)
+                delay = max(0.06, self.auto_delay)
             end_t = time.monotonic() + delay
             while time.monotonic() < end_t:
                 self.app.check_abort()
@@ -239,15 +234,14 @@ class GUIRollHandler:
         self.app.wait_if_paused()
         if self.app._clash_capture_active and self.app._clash_active_capture is not None:
             self.app._clash_active_capture["results"].append({
-                "coin_idx": int(coin_idx),
-                "triggered": bool(triggered),
-                "added_val": int(added_val),
-                "running_total": int(running_total),
+                "coin_idx": int(coin_idx), "triggered": bool(triggered),
+                "added_val": int(added_val), "running_total": int(running_total),
             })
             return
 
-        self.app.post_event("coin_reveal", {
-            "coin_idx": coin_idx, "triggered": triggered, "added_val": added_val, "running_total": running_total,
+        self.app.post_event("solo_hud_step", {
+            "actor": actor, "coin_idx": int(coin_idx), "triggered": bool(triggered),
+            "added_val": int(added_val), "running_total": int(running_total),
         })
         face = f"正面 ({added_val:+d})" if triggered else "反面 (+0)"
         engine.log(f"    硬币 {coin_idx}/{total_coins}: [{face}] -> 当前点数: {running_total}")
@@ -261,10 +255,17 @@ class GUIRollHandler:
             self.app._clash_active_capture = None
             return
 
-        self.app.post_event("roll_end", {"final_total": final_total})
+        if getattr(skill, "coins", None) and (self.app._solo_hud_actor_id == id(actor) or not engine.auto_roll):
+            end_t = time.monotonic() + 0.42
+            while time.monotonic() < end_t:
+                self.app.check_abort()
+                self.app.wait_if_paused()
+                time.sleep(0.025)
+
+        self.app.post_event("solo_hud_finalize", {"actor": actor, "final_total": int(final_total)})
         engine.log(f"  [投掷结果] {actor.name} [{skill.name}] 最终点数: {final_total}")
         if engine.auto_roll:
-            end_t = time.monotonic() + 0.08
+            end_t = time.monotonic() + 0.06
             while time.monotonic() < end_t:
                 self.app.check_abort()
                 self.app.wait_if_paused()
@@ -357,7 +358,7 @@ class GameWindow:
         self._input_result = "0"
         self._recent_stdout_lines: List[str] = []
 
-        # 拼点双方同时掷骰与头顶技能 HUD 状态
+        # 拼点双方/单方面头顶技能 HUD 与硬币抛掷动画状态
         self._clash_capture_active: bool = False
         self._clash_last_captured_action_id: Optional[int] = None
         self._clash_captured_coins_meta: Dict[int, List[Dict[str, Any]]] = {}
@@ -372,6 +373,10 @@ class GameWindow:
         self._clash_banner_cache: Dict[Tuple[Any, ...], Any] = {}
         self._clash_coin_spin_cache: Dict[Tuple[int, bool, int], Any] = {}
         self._clash_coin_state_cache: Dict[Tuple[int, bool, bool], Any] = {}
+        self._clash_coin_toss_cache: Dict[Tuple[int, bool, int, bool, bool], Any] = {}
+        self._solo_hud_actor_id: Optional[int] = None
+        self._turn_clash_time: float = 0.0
+        self._clash_in_progress: bool = False
 
         self._anim_event = threading.Event()
         self._anim_event.set()
@@ -398,7 +403,7 @@ class GameWindow:
         self._cam_y: float = 440.0
         self._cam_zoom: float = 1.0
         self._last_drawn_cam_zoom: float = 1.0
-        self._cam_mode: str = "idle"       # "idle" | "follow" | "pair" | "group"
+        self._cam_mode: str = "idle"
         self._cam_targets: List[int] = []
         self._cam_desired_zoom: float = 1.38
         self._in_turn_end_phase: bool = False
@@ -407,12 +412,10 @@ class GameWindow:
         self._turn_blackout_state: Optional[Dict[str, Any]] = None
         self._turn_blackout_hold: bool = False
 
-        # 状态/效果图片缓存
         self._status_icon_path_cache: Dict[str, Optional[Path]] = {}
         self._status_icon_rgba_cache: Dict[Tuple[str, str, int, bool, Optional[str]], Any] = {}
         self._status_icon_photo_cache: Dict[Tuple[str, str, int, bool, Optional[str]], Any] = {}
 
-        # 角色详情检视状态（右击放大面板）
         self._inspect_state: Optional[Dict[str, Any]] = None
         self._inspect_saved_cam: Optional[Dict[str, Any]] = None
         self._inspect_returning_cam: Optional[Tuple[float, float, float]] = None
@@ -616,7 +619,7 @@ class GameWindow:
             draw.text((x + 1, y + 1), text, font=font, fill=shadow)
             draw.text((x, y), text, font=font, fill=fill)
 
-    # ---- 无边框状态/效果图片加载与绘制（优先扫描 sprites/） ----
+    # ---- 无边框状态/效果图片加载与绘制 ----
     def _find_status_icon_path_by_name(
         self,
         name: str,
@@ -709,7 +712,6 @@ class GameWindow:
             cx, cy = box_size * 0.5, box_size * 0.5
             r = box_size * 0.42
             is_debuff = (category == "debuff")
-            is_buff = (category == "buff")
 
             if name == "烧伤":
                 draw.polygon([
@@ -782,7 +784,7 @@ class GameWindow:
                     pts.append((cx + math.cos(ang) * rr, cy + math.sin(ang) * rr))
                 draw.polygon(pts, fill=(252, 224, 72, 255), outline=(216, 152, 255, 255))
             else:
-                in_c = (232, 92, 106, 245) if is_debuff else ((76, 192, 130, 245) if is_buff else (232, 186, 90, 245))
+                in_c = (232, 92, 106, 245) if is_debuff else ((76, 192, 130, 245) if category == "buff" else (232, 186, 90, 245))
                 draw.polygon([(cx, cy - r * 0.95), (cx + r * 0.95, cy), (cx, cy + r * 0.95), (cx - r * 0.95, cy)], fill=in_c, outline=(255, 244, 224, 245))
                 fnt = self._get_pil_font(max(9, int(box_size * 0.36)), bold=True)
                 em = name[:2] if len(name) >= 2 and box_size >= 30 else name[:1]
@@ -1805,6 +1807,10 @@ class GameWindow:
         self._clash_banner_cache.clear()
         self._clash_coin_spin_cache.clear()
         self._clash_coin_state_cache.clear()
+        self._clash_coin_toss_cache.clear()
+        self._solo_hud_actor_id = None
+        self._turn_clash_time = 0.0
+        self._clash_in_progress = False
 
         self._inspect_state = None
         self._inspect_saved_cam = None
@@ -1970,6 +1976,9 @@ class GameWindow:
             return
         self._trigger_anim_sync("camera_focus", {"actor": actor, "zoom": zoom, "duration": 0.28})
 
+    def _get_clash_speed_mult(self) -> float:
+        return max(1.0, min(3.5, 1.0 + self._turn_clash_time * 0.22))
+
     def _get_clash_action_steps(self, char: Character, skill: Optional[Skill]) -> List[Tuple[str, int, float]]:
         n = self.sprite_mgr.get_pose_frame_count(char, "clash_action")
         if n > 0:
@@ -1983,6 +1992,10 @@ class GameWindow:
         cfg = self.sprite_mgr.get_skill_config(actor, skill)
         skip_approach = bool(extra.get("skip_approach", cfg.get("skip_approach", False)))
         hit_knockback = float(extra.get("hit_knockback", cfg.get("hit_knockback", 36.0)))
+        nearby_knockback = float(extra.get("nearby_knockback", cfg.get("nearby_knockback", 0.0)))
+        nearby_radius = float(extra.get("nearby_radius", cfg.get("nearby_radius", 420.0)))
+        hit_cam_mode = str(extra.get("hit_cam_mode", cfg.get("hit_cam_mode", ""))).lower()
+        hit_cam_zoom = float(extra.get("hit_cam_zoom", cfg.get("hit_cam_zoom", 0.88)))
         heavy_hit = bool(extra.get("heavy_hit", cfg.get("heavy_hit", hit_knockback >= 80.0)))
         custom_dir = extra.get("anim_dir") or extra.get("anim_frames") or cfg.get("frames")
 
@@ -1995,10 +2008,18 @@ class GameWindow:
             for idx, item in enumerate(raw_steps):
                 if not isinstance(item, dict):
                     continue
+                is_hidden = bool(item.get("hidden", False))
                 if item.get("pose"):
-                    p_name = str(item["pose"])
-                    f_idx = self.sprite_mgr.find_frame_index(actor, p_name, item.get("frame", 0))
-                elif skill_pose is not None:
+                    req_p = str(item["pose"])
+                    fb_p = str(item.get("fallback_pose", "windup"))
+                    if hasattr(self.sprite_mgr, "resolve_skill_pose_or_fallback") and "frame" not in item:
+                        p_name, f_idx = self.sprite_mgr.resolve_skill_pose_or_fallback(
+                            actor, skill, req_p, fallback=fb_p, custom_name=custom_dir
+                        )
+                    else:
+                        p_name = req_p if (self.sprite_mgr.has_pose(actor, req_p) or not self.sprite_mgr.has_pose(actor, fb_p)) else fb_p
+                        f_idx = self.sprite_mgr.find_frame_index(actor, p_name, item.get("frame", 0))
+                elif skill_pose is not None and not is_hidden:
                     p_name = skill_pose
                     f_idx = self.sprite_mgr.find_frame_index(actor, p_name, item.get("frame", idx))
                 else:
@@ -2008,38 +2029,58 @@ class GameWindow:
                     f_idx = 0
                 norm_steps.append({
                     "pose": p_name, "frame_idx": f_idx, "pos": str(item.get("pos", "self")).lower(),
-                    "y_offset": float(item.get("y_offset", 0.0)),
+                    "y_offset": float(item.get("y_offset", 0.0)), "hidden": is_hidden,
+                    "smooth": bool(item.get("smooth", item.get("pos") == "self_air")),
                     "dur": max(0.04, float(item.get("dur", default_dur))), "knockback": float(item.get("knockback", 0.0)),
                     "fx": str(item.get("fx", "")).lower(), "lunge": float(item.get("lunge", 0.0)),
+                    "cam": str(item.get("cam", "")).lower(),
+                    "cam_zoom": (float(item["cam_zoom"]) if item.get("cam_zoom") is not None else None),
                 })
             if norm_steps:
-                return {"steps": norm_steps, "hit_knockback": hit_knockback, "heavy_hit": heavy_hit, "skip_approach": skip_approach}
+                return {
+                    "steps": norm_steps, "hit_knockback": hit_knockback, "nearby_knockback": nearby_knockback,
+                    "nearby_radius": nearby_radius, "hit_cam_mode": hit_cam_mode, "hit_cam_zoom": hit_cam_zoom,
+                    "heavy_hit": heavy_hit, "skip_approach": skip_approach,
+                }
 
         if skill_pose is not None and skill_files:
             n = len(skill_files)
             auto_steps = [{
-                "pose": skill_pose, "frame_idx": i, "pos": "self", "y_offset": 0.0, "dur": default_dur,
-                "knockback": 0.0, "fx": ("slash" if i == n - 1 else ""), "lunge": (24.0 if i == n - 1 else 0.0),
+                "pose": skill_pose, "frame_idx": i, "pos": "self", "y_offset": 0.0, "hidden": False, "smooth": False,
+                "dur": default_dur, "knockback": 0.0, "fx": ("slash" if i == n - 1 else ""), "lunge": (24.0 if i == n - 1 else 0.0),
+                "cam": "", "cam_zoom": None,
             } for i in range(n)]
-            return {"steps": auto_steps, "hit_knockback": hit_knockback, "heavy_hit": heavy_hit, "skip_approach": skip_approach}
+            return {
+                "steps": auto_steps, "hit_knockback": hit_knockback, "nearby_knockback": nearby_knockback,
+                "nearby_radius": nearby_radius, "hit_cam_mode": hit_cam_mode, "hit_cam_zoom": hit_cam_zoom,
+                "heavy_hit": heavy_hit, "skip_approach": skip_approach,
+            }
 
         opt_a: List[Dict[str, Any]] = []
         if self.sprite_mgr.has_pose(actor, "windup"):
-            opt_a.append({"pose": "windup", "frame_idx": 0, "pos": "self", "y_offset": 0.0, "dur": 0.26, "knockback": 0.0, "fx": "", "lunge": 0.0})
+            opt_a.append({"pose": "windup", "frame_idx": 0, "pos": "self", "y_offset": 0.0, "hidden": False, "smooth": False, "dur": 0.26, "knockback": 0.0, "fx": "", "lunge": 0.0, "cam": "", "cam_zoom": None})
         atk_cnt = self.sprite_mgr.get_pose_frame_count(actor, "attack")
         if atk_cnt > 0:
             per_dur = max(0.12, 0.24 / atk_cnt)
             for i in range(atk_cnt):
-                opt_a.append({"pose": "attack", "frame_idx": i, "pos": "self", "y_offset": 0.0, "dur": per_dur,
-                              "knockback": 0.0, "fx": ("slash" if i == 0 else ""), "lunge": 30.0})
+                opt_a.append({"pose": "attack", "frame_idx": i, "pos": "self", "y_offset": 0.0, "hidden": False, "smooth": False, "dur": per_dur,
+                              "knockback": 0.0, "fx": ("slash" if i == 0 else ""), "lunge": 30.0, "cam": "", "cam_zoom": None})
         if not opt_a:
-            opt_a.append({"pose": "idle", "frame_idx": 0, "pos": "self", "y_offset": 0.0, "dur": 0.22, "knockback": 0.0, "fx": "slash", "lunge": 24.0})
-        return {"steps": opt_a, "hit_knockback": hit_knockback, "heavy_hit": heavy_hit, "skip_approach": skip_approach}
+            opt_a.append({"pose": "idle", "frame_idx": 0, "pos": "self", "y_offset": 0.0, "hidden": False, "smooth": False, "dur": 0.22, "knockback": 0.0, "fx": "slash", "lunge": 24.0, "cam": "", "cam_zoom": None})
+        return {
+            "steps": opt_a, "hit_knockback": hit_knockback, "nearby_knockback": nearby_knockback,
+            "nearby_radius": nearby_radius, "hit_cam_mode": hit_cam_mode, "hit_cam_zoom": hit_cam_zoom,
+            "heavy_hit": heavy_hit, "skip_approach": skip_approach,
+        }
 
     def _trigger_skill_attack_anim(self, act: Action, target: Optional[Character]) -> None:
         plan = self._resolve_skill_anim_plan(act.actor, act.skill)
         act.extra["_anim_windup_done"] = True
         act.extra["_anim_hit_knockback"] = plan["hit_knockback"]
+        act.extra["_anim_nearby_knockback"] = plan["nearby_knockback"]
+        act.extra["_anim_nearby_radius"] = plan["nearby_radius"]
+        act.extra["_anim_hit_cam_mode"] = plan["hit_cam_mode"]
+        act.extra["_anim_hit_cam_zoom"] = plan["hit_cam_zoom"]
         act.extra["_anim_heavy_hit"] = plan["heavy_hit"]
         self._trigger_anim_sync("skill_anim_seq", {"attacker": act.actor, "target": target, "steps": plan["steps"]})
 
@@ -2078,6 +2119,7 @@ class GameWindow:
             return
         self._focus_actors_sync([act1.actor, act2.actor])
 
+        self._clash_in_progress = True
         self._clash_capture_active = True
         self._clash_captured_rolls.clear()
         self._clash_captured_coins_meta.clear()
@@ -2085,7 +2127,6 @@ class GameWindow:
         self._clash_range_event.clear()
         self._clash_approach_done_event.clear()
 
-        # 异步开始双向移动奔赴拼点中心；不阻塞后续 roll_skill 捕获与同时掷骰
         self.post_event("arena_anim", {
             "kind": "clash_approach_async",
             "c1": act1.actor,
@@ -2129,7 +2170,6 @@ class GameWindow:
                 "results": [], "final_total": r2_val,
             }
 
-        # 立即显示双方头上拼点技能图标与旋转等待硬币
         self.post_event("clash_hud_init", {
             "c1": act1.actor, "sk1": act1.skill, "base1": rec1["base_power"], "coins1": rec1["coins_meta"],
             "c2": act2.actor, "sk2": act2.skill, "base2": rec2["base_power"], "coins2": rec2["coins_meta"],
@@ -2145,7 +2185,6 @@ class GameWindow:
             else:
                 eng.log(f"  [投掷] {rec['actor'].name} [{sk.name}] (基础值: {rec['base_power']}, 共 {rec['total_coins']} 枚变动值 | 自动投掷: {mode_str})")
 
-        # 等待双方移动进入代码设定的中等距离范围后，开始同时扔出硬币
         while not self._clash_range_event.wait(timeout=0.03):
             self.check_abort()
             self.wait_if_paused()
@@ -2154,18 +2193,20 @@ class GameWindow:
         for step_idx in range(max_coins):
             self.check_abort()
             self.wait_if_paused()
+            spd = self._get_clash_speed_mult()
             if eng.auto_roll:
                 try:
-                    delay = max(0.06, float(self.delay_var.get()))
+                    base_delay = max(0.06, float(self.delay_var.get()))
                 except Exception:
-                    delay = 0.16
+                    base_delay = 0.16
+                delay = max(0.03, base_delay / spd)
                 end_t = time.monotonic() + delay
                 while time.monotonic() < end_t:
                     self.check_abort()
                     self.wait_if_paused()
                     if not eng.auto_roll:
                         break
-                    time.sleep(0.025)
+                    time.sleep(0.02)
             if not eng.auto_roll:
                 self.wait_for_clash_coin({
                     "step_idx": step_idx + 1,
@@ -2174,11 +2215,14 @@ class GameWindow:
                     "c2_name": rec2["actor"].name,
                 })
 
+            spd = self._get_clash_speed_mult()
+            flip_dur = max(0.14, 0.40 / spd)
             res1 = rec1["results"][step_idx] if step_idx < len(rec1["results"]) else None
             res2 = rec2["results"][step_idx] if step_idx < len(rec2["results"]) else None
 
             self.post_event("clash_hud_step", {
                 "step_idx": step_idx,
+                "flip_dur": flip_dur,
                 "c1": act1.actor, "res1": res1,
                 "c2": act2.actor, "res2": res2,
             })
@@ -2191,6 +2235,13 @@ class GameWindow:
                         f"[{face}] -> 当前点数: {res['running_total']}"
                     )
 
+        if max_coins > 0:
+            end_t = time.monotonic() + max(0.14, 0.42 / self._get_clash_speed_mult())
+            while time.monotonic() < end_t:
+                self.check_abort()
+                self.wait_if_paused()
+                time.sleep(0.02)
+
         self.post_event("clash_hud_finalize", {
             "c1": act1.actor, "final1": rec1["final_total"],
             "c2": act2.actor, "final2": rec2["final_total"],
@@ -2199,7 +2250,6 @@ class GameWindow:
             if rec["skill"] is not None:
                 eng.log(f"  [投掷结果] {rec['actor'].name} [{rec['skill'].name}] 最终点数: {rec['final_total']}")
 
-        # 确保双方已移动到位，再同步刀剑对拼动画
         while not self._clash_approach_done_event.wait(timeout=0.03):
             self.check_abort()
             self.wait_if_paused()
@@ -2214,17 +2264,21 @@ class GameWindow:
         self.post_event("clash_hud_remove", {"char": loser_act.actor})
 
     def _on_evt_clash_win(self, ctx: Any) -> None:
+        self._clash_in_progress = False
         self._clash_capture_active = False
         self._clash_captured_rolls.clear()
         self._clashing_pair = None
-        # 保留胜者的头顶技能 HUD 直到技能施放完毕（ATTACK_END）
         self._trigger_skill_attack_anim(ctx.data["winner_action"], ctx.data["loser_action"].actor)
 
     def _on_evt_unopposed_start(self, ctx: Any) -> None:
+        self._clash_in_progress = False
         self._clash_capture_active = False
         act: Action = ctx.data["action"]
         self.post_event("combat_phase", None)
         self._pending_offensive_action_id = id(act)
+        self._solo_hud_actor_id = id(act.actor)
+        if act.skill is not None:
+            self.post_event("solo_hud_init", {"actor": act.actor, "skill": act.skill})
         targets = self.engine._get_aoe_targets(act) if (act.skill and act.skill.is_aoe and self.engine) else [t for t in act.targets if t.alive]
         self._focus_actors_sync([act.actor, *targets])
         self._focus_camera_actor_sync(act.actor, zoom=1.38)
@@ -2235,17 +2289,25 @@ class GameWindow:
                 self._trigger_anim_sync("aoe_approach", {"actor": act.actor})
 
     def _on_evt_aoe_start(self, ctx: Any) -> None:
+        self._clash_in_progress = False
         self._clash_capture_active = False
         act: Action = ctx.data["action"]
         targets: List[Character] = list(ctx.data.get("targets") or [])
         self.post_event("combat_phase", None)
         self._pending_offensive_action_id = id(act)
+        self._solo_hud_actor_id = id(act.actor)
+        if act.skill is not None:
+            self.post_event("solo_hud_init", {
+                "actor": act.actor, "skill": act.skill,
+                "pre_roll": act.extra.get("aoe_contest_roll"),
+            })
         self._focus_actors_sync([act.actor, *targets])
         self._focus_camera_actor_sync(act.actor, zoom=1.38)
         if not self._resolve_skill_anim_plan(act.actor, act.skill)["skip_approach"]:
             self._trigger_anim_sync("aoe_approach", {"actor": act.actor})
         if act.extra.get("aoe_contest_roll") is not None:
             self._pending_offensive_action_id = None
+            self._solo_hud_actor_id = None
             self._trigger_skill_attack_anim(act, targets[0] if targets else None)
 
     def _on_evt_after_skill_roll(self, ctx: Any) -> None:
@@ -2253,6 +2315,7 @@ class GameWindow:
         if act is None or act.extra.get("_anim_windup_done") or id(act) != self._pending_offensive_action_id:
             return
         self._pending_offensive_action_id = None
+        self._solo_hud_actor_id = None
         targets = [t for t in act.targets if t.alive]
         if not targets and self.engine and act.skill and act.skill.is_aoe:
             targets = self.engine.get_enemies(act.actor)
@@ -2267,11 +2330,20 @@ class GameWindow:
         is_primary = src_type in ("skill", "aoe", "unbreakable", "pursuit")
         if is_primary:
             self.post_event("unfade_actor", {"char": dmg_ctx.target})
-            kb = float(act.extra.get("_anim_hit_knockback", 36.0)) if act else 36.0
+            pushed_set = act.extra.setdefault("_shockwave_pushed_ids", set()) if act else set()
+            already_pushed = id(dmg_ctx.target) in pushed_set
+            kb = 22.0 if already_pushed else (float(act.extra.get("_anim_hit_knockback", 36.0)) if act else 36.0)
+            nearby_kb = float(act.extra.get("_anim_nearby_knockback", 0.0)) if act else 0.0
+            nearby_rad = float(act.extra.get("_anim_nearby_radius", 420.0)) if act else 420.0
+            cam_mode = str(act.extra.get("_anim_hit_cam_mode", "")) if act else ""
+            cam_zoom = float(act.extra.get("_anim_hit_cam_zoom", 0.88)) if act else 0.88
             heavy = bool(act.extra.get("_anim_heavy_hit", kb >= 80.0)) if act else (kb >= 80.0)
             self._trigger_anim_sync("hit_impact", {
                 "attacker": dmg_ctx.attacker, "target": dmg_ctx.target,
-                "damage": dmg_val, "source_type": src_type, "knockback": kb, "heavy": heavy,
+                "damage": dmg_val, "source_type": src_type, "knockback": kb,
+                "nearby_knockback": nearby_kb, "nearby_radius": nearby_rad,
+                "pushed_ids": pushed_set, "hit_cam_mode": cam_mode, "hit_cam_zoom": cam_zoom,
+                "heavy": heavy,
             })
         else:
             if self._in_turn_end_phase:
@@ -2289,12 +2361,14 @@ class GameWindow:
             self.post_event("char_retire", {"char": ctx.data["character"]})
 
     def _on_evt_reset_in_place(self, ctx: Any) -> None:
+        self._clash_in_progress = False
         self._clash_capture_active = False
         self._clash_captured_rolls.clear()
         self._clashing_pair = None
         self.post_event("pose_reset_in_place", None)
 
     def _on_evt_turn_end_center(self, ctx: Any) -> None:
+        self._clash_in_progress = False
         self._clash_capture_active = False
         self._clash_captured_rolls.clear()
         self._clashing_pair = None
@@ -2333,6 +2407,7 @@ class GameWindow:
         self._trigger_anim_sync("turn_end_blackout", {})
 
     def _on_evt_turn_start_banner(self, ctx: Any) -> None:
+        self._clash_in_progress = False
         self._clash_capture_active = False
         self._clash_captured_rolls.clear()
         self._post_turn_end_pursuit_pending = False
@@ -2789,7 +2864,7 @@ class GameWindow:
         self._slot_photo_cache[key] = photo
         return photo
 
-    # ---- 头顶拼点技能 HUD（图标+加值+实时数值+旋转/高光/暗淡硬币） ----
+    # ---- 头顶拼点/单攻技能 HUD（图标+加值+实时数值+左右旋转与抛掷硬币） ----
     def _get_clash_coin_spin_photo(self, r: int, unbreakable: bool, spin_step: int) -> Optional[Any]:
         if not _HAS_PIL or Image is None or ImageDraw is None or ImageTk is None:
             return None
@@ -2821,7 +2896,6 @@ class GameWindow:
         draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=fill_c, outline=rim_c, width=max(1, r // 5))
         if rx > 4.0:
             draw.ellipse((cx - rx * 0.56, cy - ry * 0.56, cx + rx * 0.56, cy + ry * 0.56), outline=in_c, width=1)
-            # 旋转高光切面
             sx = math.sin(ang * 2.0) * rx * 0.35
             draw.line((cx + sx, cy - ry * 0.65, cx - sx, cy + ry * 0.65), fill=(255, 250, 224, 175), width=max(1, r // 5))
 
@@ -2829,58 +2903,84 @@ class GameWindow:
         self._clash_coin_spin_cache[key] = photo
         return photo
 
-    def _get_clash_coin_state_photo(self, r: int, unbreakable: bool, is_heads: bool) -> Optional[Any]:
+    def _get_tossing_coin_photo(
+        self, r: int, unbreakable: bool, cos_val: float, show_heads: bool, landed: bool
+    ) -> Optional[Any]:
+        """融合硬币.py的金银配色与'正/反'字样，取消垂直压扁，保留左右水平旋转"""
         if not _HAS_PIL or Image is None or ImageDraw is None or ImageTk is None:
             return None
-        r = max(7, int(r))
-        key = (r, bool(unbreakable), bool(is_heads))
-        if key in self._clash_coin_state_cache:
-            return self._clash_coin_state_cache[key]
+        r = max(8, int(r))
+        cos_q = 10 if landed else max(2, min(10, int(round(abs(cos_val) * 10.0))))
+        key = (r, bool(unbreakable), cos_q, bool(show_heads), bool(landed))
+        if key in self._clash_coin_toss_cache:
+            return self._clash_coin_toss_cache[key]
 
-        pad = 9 if is_heads else 4
+        pad = 8 if (landed and show_heads) else 3
         sz = r * 2 + pad * 2
         img = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         cx, cy = sz * 0.5, sz * 0.5
 
-        if is_heads:
-            # 扔出正面：发出明亮外层高光光晕与镜面高光
+        cos_w = cos_q / 10.0
+        rx = max(2.0, r * cos_w)
+        ry = float(r)
+
+        if show_heads:
             if unbreakable:
                 glow_col = (255, 86, 104)
-                fill_c = (234, 62, 78, 255)
-                rim_c = (255, 220, 224, 255)
-                in_c = (255, 164, 172, 230)
+                main_c = (232, 58, 76, 255)
+                rim_c = (255, 215, 96, 255)
+                txt_c = (255, 245, 210, 255)
             else:
-                glow_col = (255, 224, 102)
-                fill_c = (250, 204, 86, 255)
-                rim_c = (255, 252, 224, 255)
-                in_c = (182, 126, 28, 230)
+                glow_col = (255, 215, 0)
+                main_c = (255, 215, 0, 255)     # 硬币.py GOLD_LIGHT
+                rim_c = (218, 165, 32, 255)      # 硬币.py GOLD_DARK
+                txt_c = (156, 104, 10, 255)
+            label = "正"
+        else:
+            if unbreakable:
+                main_c = (160, 112, 120, 240) if not landed else (130, 88, 96, 220)
+                rim_c = (196, 142, 150, 245)
+                txt_c = (86, 42, 50, 240)
+            else:
+                main_c = (230, 235, 240, 250) if not landed else (196, 202, 212, 235)  # 硬币.py SILVER_LIGHT
+                rim_c = (160, 170, 180, 255)                                           # 硬币.py SILVER_DARK
+                txt_c = (118, 126, 138, 255)
+            glow_col = None
+            label = "反"
 
+        if landed and show_heads and glow_col is not None:
             for step in range(4, 0, -1):
-                gr = r + step * 1.8
-                al = int(28 * (5 - step))
+                gr = r + step * 1.6
+                al = int(26 * (5 - step))
                 draw.ellipse((cx - gr, cy - gr, cx + gr, cy + gr), fill=(*glow_col, al))
 
-            draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=fill_c, outline=rim_c, width=2)
-            draw.ellipse((cx - r * 0.58, cy - r * 0.58, cx + r * 0.58, cy + r * 0.58), outline=in_c, width=1)
-            # 镜面高光月牙/星点
-            draw.arc((cx - r * 0.72, cy - r * 0.72, cx + r * 0.72, cy + r * 0.72), start=205, end=295, fill=(255, 255, 245, 240), width=max(2, r // 4))
-            draw.ellipse((cx - r * 0.55, cy - r * 0.58, cx - r * 0.18, cy - r * 0.22), fill=(255, 255, 245, 235))
-        else:
-            # 扔出反面：暗淡无高光
-            if unbreakable:
-                fill_c = (74, 34, 38, 215)
-                rim_c = (118, 62, 68, 215)
-                in_c = (48, 20, 24, 200)
-            else:
-                fill_c = (74, 68, 56, 210)
-                rim_c = (118, 108, 92, 210)
-                in_c = (48, 44, 36, 195)
-            draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=fill_c, outline=rim_c, width=1)
-            draw.ellipse((cx - r * 0.54, cy - r * 0.54, cx + r * 0.54, cy + r * 0.54), outline=in_c, width=1)
+        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=main_c, outline=rim_c, width=max(2, r // 5))
+        if rx > 4.0:
+            draw.ellipse((cx - rx * 0.70, cy - ry * 0.70, cx + rx * 0.70, cy + ry * 0.70), outline=rim_c, width=1)
+
+        if cos_w >= 0.35:
+            f_sz = max(9, int(r * 1.25))
+            fnt = self._get_pil_font(f_sz, bold=True)
+            t_tmp = Image.new("RGBA", (f_sz * 2 + 8, f_sz * 2 + 8), (0, 0, 0, 0))
+            td = ImageDraw.Draw(t_tmp)
+            try:
+                td.text((t_tmp.width * 0.5, t_tmp.height * 0.5), label, font=fnt, fill=txt_c, anchor="mm")
+            except Exception:
+                td.text((4, 2), label, font=fnt, fill=txt_c)
+            tb = t_tmp.getchannel("A").getbbox()
+            if tb is not None:
+                glyph = t_tmp.crop(tb)
+                gw = max(1, int(round(glyph.width * cos_w)))
+                gh = max(1, glyph.height)
+                res_a = getattr(Image, "Resampling", Image)
+                g_scaled = glyph.resize((gw, gh), getattr(res_a, "BILINEAR", Image.BILINEAR))
+                img.paste(g_scaled, (int(round(cx - gw * 0.5)), int(round(cy - gh * 0.5))), g_scaled)
 
         photo = ImageTk.PhotoImage(img)
-        self._clash_coin_state_cache[key] = photo
+        if len(self._clash_coin_toss_cache) > 160:
+            self._clash_coin_toss_cache.clear()
+        self._clash_coin_toss_cache[key] = photo
         return photo
 
     def _get_clash_icon_photo(self, skill: Skill, slot_sz: int, current_val: int, bonus_txt: str) -> Optional[Any]:
@@ -2909,13 +3009,11 @@ class GameWindow:
             (icx - r_out, icy + r_out * 0.48), (icx - r_out, icy - r_out * 0.48),
         ]
 
-        # 底层八角槽位图片或几何八角框
         base = self._get_slot_base_rgba()
         if base is not None:
             res_attr = getattr(Image, "Resampling", Image)
             b_img = base.resize((slot_sz, slot_sz), getattr(res_attr, "LANCZOS", Image.BICUBIC))
             img.paste(b_img, (int(round(icx - slot_sz * 0.5)), int(round(icy - slot_sz * 0.5))), b_img)
-            # 内圈暗色衬底让动态数值极清晰
             r_in = slot_sz * 0.35
             pts_in = [
                 (icx - r_in * 0.55, icy - r_in), (icx + r_in * 0.55, icy - r_in),
@@ -2927,17 +3025,14 @@ class GameWindow:
         else:
             draw.polygon(pts_out, fill=(28, 22, 24, 238), outline=(*bd_rgb, 255))
 
-        # 发光外框线
         draw.line([*pts_out, pts_out[0]], fill=(*bd_rgb, 250), width=max(2, slot_sz // 24))
 
-        # 图标正上方：本次硬币加值徽章（如 +4、+6）
         f_bonus = self._get_pil_font(max(13, int(slot_sz * 0.30)), bold=True)
         bw = max(36, self._pil_text_size(draw, bonus_txt, f_bonus)[0] + 14)
         bx0, by0, bx1, by1 = icx - bw * 0.5, 2.0, icx + bw * 0.5, float(badge_h + 2)
         draw.rounded_rectangle((bx0, by0, bx1, by1), radius=5, fill=(24, 18, 20, 235), outline=(*bd_rgb, 240), width=1)
         self._pil_draw_text_shadow(draw, (icx, (by0 + by1) * 0.5), bonus_txt, f_bonus, (255, 234, 174, 255), anchor="mm")
 
-        # 图标正中央：当前技能数值（随硬币扔出实时跳变）
         f_val = self._get_pil_font(max(22, int(slot_sz * 0.52)), bold=True)
         val_str = str(int(current_val))
         for ox_s, oy_s in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1)):
@@ -2970,13 +3065,11 @@ class GameWindow:
         bd_rgb = _hex_to_rgb(bd_hex)
         slant = max(10, int(ban_h * 0.45))
         if is_left_side:
-            # 向左侧展开（左尖斜切、右侧衔接到技能图标底下）
             pts = [(slant, 1), (ban_w - 1, 1), (ban_w - 1, ban_h - 2), (1, ban_h - 2)]
             draw.polygon(pts, fill=(18, 20, 28, 222), outline=(*bd_rgb, 235))
             draw.line((slant, 2, ban_w - 2, 2), fill=(*bd_rgb, 245), width=2)
             self._pil_draw_text_shadow(draw, (ban_w - int(18 * scale_q), ban_h * 0.5), skill_name, f_name, (255, 244, 214, 255), anchor="rm")
         else:
-            # 向右侧展开
             pts = [(1, 1), (ban_w - slant, 1), (ban_w - 1, ban_h - 2), (1, ban_h - 2)]
             draw.polygon(pts, fill=(18, 20, 28, 222), outline=(*bd_rgb, 235))
             draw.line((1, 2, ban_w - slant, 2), fill=(*bd_rgb, 245), width=2)
@@ -2999,7 +3092,6 @@ class GameWindow:
         coin_r = max(8, int(round(10 * scale_q)))
         spin_step = int((now * 11.0) % 10)
 
-        # 若双方同时在场上，以左右坐标确定向哪侧展开横幅，防止重叠
         pair_x: Dict[int, float] = {}
         for item in hud_items:
             st = self._arena_actors.get(id(item["char"]))
@@ -3012,7 +3104,7 @@ class GameWindow:
             if sk is None:
                 continue
             st = self._arena_actors.get(id(ch_obj))
-            if st is None:
+            if st is None or st.get("hidden", False):
                 continue
 
             dx = float(st.get("_last_dx", cw * 0.5))
@@ -3024,7 +3116,6 @@ class GameWindow:
             else:
                 is_left_side = bool(st.get("face_right", True))
 
-            # 放在角色正上方偏外侧，双方近身时不打架
             icon_cx = max(92.0, min(cw - 92.0, dx + (-18.0 * scale_q if is_left_side else 18.0 * scale_q)))
             icon_cy = max(92.0, head_y - slot_sz * 0.54 - 16.0)
 
@@ -3033,16 +3124,14 @@ class GameWindow:
             current_val = int(item.get("current_val", sk.base_power))
             coins_info: List[Dict[str, Any]] = list(item.get("coins", ()))
 
-            # 1) 技能名字横幅（图标向角色外侧伸展）
+            # 1) 技能名字横幅
             ban_res = self._get_clash_banner_photo(sk.name, bd_hex, ban_h, is_left_side, scale_q)
             if ban_res is not None:
-                ban_photo, ban_w, _ = ban_res
+                ban_photo, _, _ = ban_res
                 if is_left_side:
-                    ban_x = icon_cx - slot_sz * 0.25
-                    cv.create_image(ban_x, icon_cy, image=ban_photo, anchor=tk.E)
+                    cv.create_image(icon_cx - slot_sz * 0.25, icon_cy, image=ban_photo, anchor=tk.E)
                 else:
-                    ban_x = icon_cx + slot_sz * 0.25
-                    cv.create_image(ban_x, icon_cy, image=ban_photo, anchor=tk.W)
+                    cv.create_image(icon_cx + slot_sz * 0.25, icon_cy, image=ban_photo, anchor=tk.W)
                 setattr(cv, f"_chud_ban_{id(ch_obj)}", ban_photo)
             else:
                 ban_w = max(120, len(sk.name) * 16 + 32)
@@ -3050,45 +3139,52 @@ class GameWindow:
                 cv.create_rectangle(bx0, icon_cy - ban_h * 0.5, bx0 + ban_w, icon_cy + ban_h * 0.5, fill="#161822", outline=bd_hex, width=2)
                 cv.create_text(bx0 + ban_w * 0.5, icon_cy, text=sk.name, fill="#FFF4D6", font=(FONT_NAME, 10, "bold"))
 
-            # 2) 硬币列（位于技能名字正上方：未扔出旋转，正面高光，反面暗淡）
+            # 2) 硬币列（未扔出：左右旋转；扔出：抛物线抛起落回 + 左右旋转 + 金银正反面，无抛物线阴影）
             if coins_info:
                 coin_cy = icon_cy - ban_h * 0.5 - coin_r - 5.0
                 coin_step = coin_r * 2.45
+                peak_h = coin_r * 3.2
                 for ci, cinfo in enumerate(coins_info):
-                    c_state = cinfo["state"]  # "unrevealed" | "heads" | "tails"
+                    c_state = cinfo["state"]
                     unb = bool(cinfo["unbreakable"])
                     if is_left_side:
                         cx_c = icon_cx - slot_sz * 0.52 - coin_r - ci * coin_step
                     else:
                         cx_c = icon_cx + slot_sz * 0.52 + coin_r + ci * coin_step
 
+                    draw_cy = coin_cy
                     if c_state == "unrevealed":
                         c_photo = self._get_clash_coin_spin_photo(coin_r, unb, (spin_step + ci * 2) % 10)
+                    elif c_state == "flipping":
+                        u = min(1.0, float(cinfo.get("flip_elapsed", 0.0)) / max(0.05, float(cinfo.get("flip_dur", 0.40))))
+                        draw_cy = coin_cy - 4.0 * peak_h * u * (1.0 - u)
+                        ang_rad = ci * 0.7 + u * 4.0 * math.pi
+                        cos_v = math.cos(ang_rad)
+                        show_h = bool(cinfo.get("result_heads")) if u >= 0.85 else (cos_v >= 0.0)
+                        c_photo = self._get_tossing_coin_photo(coin_r, unb, cos_v, show_h, landed=False)
                     else:
-                        c_photo = self._get_clash_coin_state_photo(coin_r, unb, is_heads=(c_state == "heads"))
+                        c_photo = self._get_tossing_coin_photo(coin_r, unb, 1.0, (c_state == "heads"), landed=True)
 
                     if c_photo is not None:
-                        cv.create_image(cx_c, coin_cy, image=c_photo, anchor=tk.CENTER)
+                        cv.create_image(cx_c, draw_cy, image=c_photo, anchor=tk.CENTER)
                         setattr(cv, f"_chud_coin_{id(ch_obj)}_{ci}", c_photo)
                     else:
                         if c_state == "unrevealed":
                             cw_f = coin_r * max(0.22, abs(math.cos(now * 11.0 + ci)))
-                            col_f = "#C8323E" if unb else "#DAA848"
-                            cv.create_oval(cx_c - cw_f, coin_cy - coin_r, cx_c + cw_f, coin_cy + coin_r, fill=col_f, outline="#FFF")
-                        elif c_state == "heads":
-                            col_f = "#F04858" if unb else "#FFD95A"
-                            cv.create_oval(cx_c - coin_r - 2, coin_cy - coin_r - 2, cx_c + coin_r + 2, coin_cy + coin_r + 2, outline="#FFF4B0", width=2)
-                            cv.create_oval(cx_c - coin_r, coin_cy - coin_r, cx_c + coin_r, coin_cy + coin_r, fill=col_f, outline="#FFF")
+                            cv.create_oval(cx_c - cw_f, draw_cy - coin_r, cx_c + cw_f, draw_cy + coin_r, fill=("#C8323E" if unb else "#DAA848"), outline="#FFF")
+                        elif c_state == "flipping":
+                            u = min(1.0, float(cinfo.get("flip_elapsed", 0.0)) / max(0.05, float(cinfo.get("flip_dur", 0.40))))
+                            draw_cy = coin_cy - 4.0 * peak_h * u * (1.0 - u)
+                            cv.create_oval(cx_c - coin_r, draw_cy - coin_r, cx_c + coin_r, draw_cy + coin_r, fill="#FFD700", outline="#DAA520")
                         else:
-                            cv.create_oval(cx_c - coin_r, coin_cy - coin_r, cx_c + coin_r, coin_cy + coin_r, fill="#48433A", outline="#70685A")
+                            col_f = "#FFD700" if c_state == "heads" else "#E6EBF0"
+                            cv.create_oval(cx_c - coin_r, draw_cy - coin_r, cx_c + coin_r, draw_cy + coin_r, fill=col_f, outline="#888")
 
-            # 3) 技能图标 + 图标内部当前数值 + 图标上方加值徽章（绘制在最上层）
+            # 3) 技能图标 + 内部数值 + 顶部加值徽章
             ico_res = self._get_clash_icon_photo(sk, slot_sz, current_val, bonus_txt)
             if ico_res is not None:
                 ico_photo, icx_off, icy_off, _, _ = ico_res
-                draw_x = icon_cx - icx_off
-                draw_y = icon_cy - icy_off
-                cv.create_image(draw_x, draw_y, image=ico_photo, anchor=tk.NW)
+                cv.create_image(icon_cx - icx_off, icon_cy - icy_off, image=ico_photo, anchor=tk.NW)
                 setattr(cv, f"_chud_ico_{id(ch_obj)}", ico_photo)
             else:
                 r = slot_sz * 0.46
@@ -3379,13 +3475,28 @@ class GameWindow:
         ):
             return cw * 0.5, ch * 0.5, 1.0
 
+        if self._cam_mode == "hold":
+            return self._cam_x, self._cam_y, self._cam_zoom
+
+        if self._cam_mode == "wide":
+            z_wide = max(0.75, min(1.05, float(self._cam_desired_zoom or 0.88)))
+            if self._cam_targets:
+                states = [self._arena_actors[cid] for cid in self._cam_targets if cid in self._arena_actors]
+                if states:
+                    xs = [float(s["cur_x"]) for s in states]
+                    ys = [float(s["cur_y"]) for s in states]
+                    tx = max(cw * 0.30, min(cw * 0.70, (min(xs) + max(xs)) * 0.5))
+                    ty = max(ch * 0.34, min(ch * 0.60, (min(ys) + max(ys)) * 0.5 - ch * 0.12))
+                    return tx, ty, z_wide
+            return cw * 0.5, ch * 0.5, z_wide
+
         if self._cam_mode == "follow" and self._cam_targets:
             st = self._arena_actors.get(self._cam_targets[0])
             if st is None:
                 return cw * 0.5, ch * 0.5, 1.0
             tx = max(cw * 0.14, min(cw * 0.86, float(st["cur_x"])))
-            ty = max(ch * 0.26, min(ch * 0.65, float(st["cur_y"]) - ch * 0.14))
-            return tx, ty, max(1.0, min(1.50, float(self._cam_desired_zoom or 1.38)))
+            ty = max(ch * 0.22, min(ch * 0.65, float(st["cur_y"]) - ch * 0.14))
+            return tx, ty, max(1.0, min(1.58, float(self._cam_desired_zoom or 1.38)))
 
         if self._cam_mode in ("pair", "group") and self._cam_targets:
             states = [self._arena_actors[cid] for cid in self._cam_targets if cid in self._arena_actors]
@@ -3433,6 +3544,7 @@ class GameWindow:
             self._arena_actors[id(c)] = {
                 "char": c, "home_x": 200.0, "home_y": 300.0, "cur_x": 200.0, "cur_y": 300.0,
                 "ground_y": 300.0, "pose": "idle" if c.alive else "retire", "frame_idx": 0, "opacity": 1.0,
+                "hidden": False,
                 "face_right": (not getattr(c, "is_neutral", False) and c.team == "P1"),
                 "z_order": 0, "shake_amp": 0.0, "speech_text": "", "speech_until": 0.0,
                 "dot_stack_ts": 0.0, "dot_stack_count": 0,
@@ -3529,6 +3641,17 @@ class GameWindow:
         self._arena_last_tick = frame_start
         cw, ch = max(640, self.arena_canvas.winfo_width()), max(360, self.arena_canvas.winfo_height())
         if not self._paused:
+            if (
+                self._inspect_state is None
+                and not self._waiting_clash_coin
+                and not self._waiting_coin
+                and (
+                    self._clash_in_progress
+                    or (self._active_anim is not None and self._active_anim["kind"] in ("clash_approach", "clash_approach_async", "clash_exchange", "clash_tie"))
+                )
+            ):
+                self._turn_clash_time += dt
+            self._step_hud_coins(dt)
             self._step_active_anim(dt)
             self._step_camera(dt, cw, ch)
             self._arena_fx = [fx for fx in self._arena_fx if not fx.__setitem__("elapsed", fx["elapsed"] + dt) and fx["elapsed"] < fx["duration"]]
@@ -3553,6 +3676,8 @@ class GameWindow:
             self._turn_blackout_state = None
 
         if kind == "turn_end_center":
+            self._turn_clash_time = 0.0
+            self._clash_in_progress = False
             self._clashing_pair = self._focus_actor_ids = None
             self._clash_hud_states.clear()
             self._hide_roll_pill()
@@ -3563,6 +3688,7 @@ class GameWindow:
             for st in self._arena_actors.values():
                 st["frame_idx"] = 0
                 st["z_order"] = 0
+                st["hidden"] = False
                 st["pose"] = "idle" if st["char"].alive else "retire"
                 sop = float(st.get("opacity", 1.0))
                 if sop < 0.99:
@@ -3599,13 +3725,15 @@ class GameWindow:
 
         elif kind == "turn_start_intro":
             t_num = int(data.get("turn_num", 1))
+            self._turn_clash_time = 0.0
+            self._clash_in_progress = False
             self._clashing_pair = self._focus_actor_ids = None
             self._clash_hud_states.clear()
             self._hide_dock_overlay()
             self._hide_roll_pill()
             for st in self._arena_actors.values():
                 ch_obj = st["char"]
-                st["z_order"], st["frame_idx"], st["opacity"] = 0, 0, 1.0
+                st["z_order"], st["frame_idx"], st["opacity"], st["hidden"] = 0, 0, 1.0, False
                 st["cur_x"], st["cur_y"], st["ground_y"] = st["home_x"], st["home_y"], st["home_y"]
                 st["face_right"] = (st["home_x"] <= cw * 0.5) if getattr(ch_obj, "is_neutral", False) else (ch_obj.team == "P1")
                 st["pose"] = "idle" if ch_obj.alive else "retire"
@@ -3686,10 +3814,11 @@ class GameWindow:
             if abs(s1["cur_x"] - s2["cur_x"]) <= trigger_dist:
                 self._clash_range_event.set()
 
+            spd = self._get_clash_speed_mult()
             self._active_anim = {
                 "kind": kind,
                 "elapsed": 0.0,
-                "duration": 0.62 if is_async else 0.42,
+                "duration": max(0.14, (0.62 if is_async else 0.42) / spd),
                 "is_async": is_async,
                 "movers": [(s1, s1["cur_x"], s1["cur_y"], tx1, mid_y), (s2, s2["cur_x"], s2["cur_y"], tx2, mid_y)],
             }
@@ -3725,9 +3854,14 @@ class GameWindow:
                 return
             self._cam_mode = "pair"
             self._cam_targets = [id(data["c1"]), id(data["c2"])]
-            st1, st2 = self._get_clash_action_steps(s1["char"], data.get("sk1")), self._get_clash_action_steps(s2["char"], data.get("sk2"))
-            self._active_anim = {"kind": "clash_exchange", "elapsed": 0.0, "duration": max(0.15, sum(d for _, _, d in st1), sum(d for _, _, d in st2)),
-                                 "s1": s1, "s2": s2, "steps1": st1, "steps2": st2}
+            spd = self._get_clash_speed_mult()
+            st1 = [(pn, fi, max(0.025, sd / spd)) for pn, fi, sd in self._get_clash_action_steps(s1["char"], data.get("sk1"))]
+            st2 = [(pn, fi, max(0.025, sd / spd)) for pn, fi, sd in self._get_clash_action_steps(s2["char"], data.get("sk2"))]
+            self._active_anim = {
+                "kind": "clash_exchange", "elapsed": 0.0,
+                "duration": max(0.06, sum(d for _, _, d in st1), sum(d for _, _, d in st2)),
+                "s1": s1, "s2": s2, "steps1": st1, "steps2": st2,
+            }
 
         elif kind == "clash_tie":
             s1, s2 = self._arena_actors.get(id(data["c1"])), self._arena_actors.get(id(data["c2"]))
@@ -3737,7 +3871,11 @@ class GameWindow:
             self._cam_mode = "pair"
             self._cam_targets = [id(data["c1"]), id(data["c2"])]
             self._arena_fx.append({"kind": "clash_spark", "x": (s1["cur_x"] + s2["cur_x"]) / 2.0, "y": (s1["cur_y"] + s2["cur_y"]) / 2.0 - 75.0, "elapsed": 0.0, "duration": 0.28, "color": ACCENT_GOLD})
-            self._active_anim = {"kind": "clash_tie", "elapsed": 0.0, "duration": 0.22, "s1": s1, "s2": s2, "x1": s1["cur_x"], "x2": s2["cur_x"]}
+            self._active_anim = {
+                "kind": "clash_tie", "elapsed": 0.0,
+                "duration": max(0.06, 0.22 / self._get_clash_speed_mult()),
+                "s1": s1, "s2": s2, "x1": s1["cur_x"], "x2": s2["cur_x"],
+            }
 
         elif kind == "skill_anim_seq":
             sa, st = self._arena_actors.get(id(data["attacker"])), self._arena_actors.get(id(data["target"])) if data.get("target") else None
@@ -3760,7 +3898,8 @@ class GameWindow:
                 "kind": "skill_anim_seq", "elapsed": 0.0, "duration": max(0.05, acc), "sa": sa, "st": st,
                 "timeline": tl, "active_idx": -1, "sa_base_x": sa["cur_x"], "sa_base_y": sa["cur_y"],
                 "sa_base_ground": float(sa.get("ground_y", sa["cur_y"])),
-                "lunge_sx": sa["cur_x"], "lunge_tx": sa["cur_x"], "step_s": 0.0, "step_e": 0.1,
+                "move_sx": sa["cur_x"], "move_sy": sa["cur_y"], "move_tx": sa["cur_x"], "move_ty": sa["cur_y"],
+                "smooth_move": False, "lunge_sx": sa["cur_x"], "lunge_tx": sa["cur_x"], "step_s": 0.0, "step_e": 0.1,
                 "kb_sx": st["cur_x"] if st else 0.0, "kb_tx": st["cur_x"] if st else 0.0, "kb_active": False, "kb_s": 0.0, "kb_e": 0.1,
             }
 
@@ -3768,24 +3907,62 @@ class GameWindow:
             st = self._arena_actors.get(id(data["target"]))
             sa = self._arena_actors.get(id(data["attacker"])) if data.get("attacker") else None
             dmg, kb = int(data.get("damage", 0)), float(data.get("knockback", 36.0))
+            nearby_kb = float(data.get("nearby_knockback", 0.0))
+            nearby_rad = max(320.0, cw * 0.34, float(data.get("nearby_radius", 420.0)))
+            pushed_ids = data.get("pushed_ids")
             heavy = bool(data.get("heavy", kb >= 80.0))
             if st is None:
                 self._anim_event.set()
                 return
-            if sa is not None and sa is not st:
+
+            hit_cam_mode = str(data.get("hit_cam_mode", "")).lower()
+            if hit_cam_mode == "wide":
+                self._cam_mode = "wide"
+                self._cam_targets = [id(sa["char"]), id(st["char"])] if (sa is not None and sa is not st) else [id(st["char"])]
+                self._cam_desired_zoom = float(data.get("hit_cam_zoom", 0.88))
+            elif sa is not None and sa is not st:
                 self._cam_mode = "pair"
                 self._cam_targets = [id(sa["char"]), id(st["char"])]
             else:
                 self._cam_mode = "follow"
                 self._cam_targets = [id(st["char"])]
                 self._cam_desired_zoom = 1.40
+
             st["pose"], st["frame_idx"], st["shake_amp"] = ("dmg" if st["char"].alive else "retire"), 0, (20.0 if heavy else 14.0)
             self._arena_shake_amp = 12.0 if heavy else 6.0
             sign = 1.0 if (sa and st["cur_x"] >= sa["cur_x"]) or not st["face_right"] else -1.0
-            kb_x = max(65.0, min(cw - 65.0, st["cur_x"] + sign * kb))
+            impact_x, impact_y = float(st["cur_x"]), float(st["cur_y"])
+            kb_x = max(65.0, min(cw - 65.0, impact_x + sign * kb))
+            if isinstance(pushed_ids, set):
+                pushed_ids.add(id(st["char"]))
+
+            nearby_movers: List[Tuple[Dict[str, Any], float, float]] = []
+            if nearby_kb > 0.0:
+                self._arena_fx.append({
+                    "kind": "shockwave_ring", "x": impact_x, "y": impact_y - 50,
+                    "elapsed": 0.0, "duration": 0.42, "color": ACCENT_GOLD if heavy else ACCENT_RED,
+                })
+                for cid, nst in self._arena_actors.items():
+                    if nst is st or nst is sa or not nst["char"].alive or nst.get("hidden"):
+                        continue
+                    if isinstance(pushed_ids, set) and cid in pushed_ids:
+                        continue
+                    dist = math.hypot(float(nst["cur_x"]) - impact_x, float(nst["cur_y"]) - impact_y)
+                    if dist <= nearby_rad:
+                        n_dir = (1.0 if float(nst["cur_x"]) >= impact_x else -1.0) if abs(float(nst["cur_x"]) - impact_x) > 25.0 else sign
+                        falloff = max(0.55, 1.0 - (dist / nearby_rad) * 0.45)
+                        n_tx = max(65.0, min(cw - 65.0, float(nst["cur_x"]) + n_dir * nearby_kb * falloff))
+                        nst["pose"], nst["frame_idx"], nst["shake_amp"] = "dmg", 0, 12.0
+                        nearby_movers.append((nst, float(nst["cur_x"]), n_tx))
+                        if isinstance(pushed_ids, set):
+                            pushed_ids.add(cid)
+
             self._spawn_damage_popup(st, dmg, data.get("source_type", "skill"), heavy=heavy)
-            self._arena_fx.append({"kind": ("heavy_burst" if heavy else "slash_hit"), "x": st["cur_x"], "y": st["cur_y"] - 72, "elapsed": 0.0, "duration": (0.36 if heavy else 0.28), "color": (ACCENT_GOLD if heavy else ACCENT_RED)})
-            self._active_anim = {"kind": "hit_impact", "elapsed": 0.0, "duration": (0.42 if heavy else 0.28), "st": st, "sx": st["cur_x"], "tx": kb_x}
+            self._arena_fx.append({"kind": ("heavy_burst" if heavy else "slash_hit"), "x": impact_x, "y": impact_y - 72, "elapsed": 0.0, "duration": (0.36 if heavy else 0.28), "color": (ACCENT_GOLD if heavy else ACCENT_RED)})
+            self._active_anim = {
+                "kind": "hit_impact", "elapsed": 0.0, "duration": (0.44 if (heavy or nearby_movers) else 0.28),
+                "st": st, "sx": impact_x, "tx": kb_x, "nearby_movers": nearby_movers,
+            }
         else:
             self._anim_event.set()
 
@@ -3957,12 +4134,43 @@ class GameWindow:
             if cur_idx > anim["active_idx"]:
                 if anim["kb_active"] and st is not None:
                     st["cur_x"] = anim["kb_tx"]
+                if anim.get("smooth_move"):
+                    sa["cur_x"], sa["cur_y"] = anim["move_tx"], anim["move_ty"]
                 anim["active_idx"] = cur_idx
+                sa["hidden"] = bool(s_info.get("hidden", False))
                 sa["pose"], sa["frame_idx"] = s_info["pose"], s_info["frame_idx"]
+
+                cam_req = s_info.get("cam", "")
+                if cam_req == "hold":
+                    self._cam_mode = "hold"
+                elif cam_req == "target" and st is not None:
+                    self._cam_mode = "follow"
+                    self._cam_targets = [id(st["char"])]
+                    if s_info.get("cam_zoom") is not None:
+                        self._cam_desired_zoom = float(s_info["cam_zoom"])
+                elif cam_req == "actor":
+                    self._cam_mode = "follow"
+                    self._cam_targets = [id(sa["char"])]
+                    if s_info.get("cam_zoom") is not None:
+                        self._cam_desired_zoom = float(s_info["cam_zoom"])
+                elif cam_req == "pair" and st is not None:
+                    self._cam_mode = "pair"
+                    self._cam_targets = [id(sa["char"]), id(st["char"])]
+                elif cam_req == "wide":
+                    self._cam_mode = "wide"
+                    self._cam_targets = [id(sa["char"]), id(st["char"])] if st is not None else [id(sa["char"])]
+                    if s_info.get("cam_zoom") is not None:
+                        self._cam_desired_zoom = float(s_info["cam_zoom"])
+
                 pos, y_off = s_info.get("pos", "self"), float(s_info.get("y_offset", 0.0))
+                prev_x, prev_y = float(sa["cur_x"]), float(sa["cur_y"])
                 tgt_x, tgt_y, ground_plane = anim["sa_base_x"], anim["sa_base_y"], anim["sa_base_ground"]
                 if pos == "home":
                     tgt_x, tgt_y, ground_plane = sa["home_x"], sa["home_y"], sa["home_y"]
+                elif pos == "self_air":
+                    tgt_x = anim["sa_base_x"]
+                    ground_plane = anim["sa_base_ground"]
+                    tgt_y = max(ch * 0.14, ground_plane + (y_off if y_off != 0.0 else -125.0))
                 elif pos in ("mid", "mid_top") and st is not None:
                     tgt_x = (anim["sa_base_x"] + st["cur_x"]) / 2.0
                     ground_plane = min(anim["sa_base_ground"], float(st.get("ground_y", st["cur_y"])))
@@ -3974,10 +4182,17 @@ class GameWindow:
                 else:
                     tgt_y = ground_plane + y_off
 
-                if pos in ("mid", "mid_top", "enemy", "target"):
-                    d_col = ACCENT_RED if s_info.get("fx") == "burst" else ACCENT_GOLD
-                    self._arena_fx.append({"kind": "dash_line", "x0": sa["cur_x"], "y0": sa["cur_y"] - 50, "x1": tgt_x, "y1": tgt_y - 50, "elapsed": 0.0, "duration": 0.28, "color": d_col})
-                sa["cur_x"], sa["cur_y"], sa["ground_y"] = tgt_x, tgt_y, ground_plane
+                is_smooth = bool(s_info.get("smooth", pos == "self_air")) and not sa["hidden"]
+                anim["smooth_move"] = is_smooth
+                anim["move_sx"], anim["move_sy"] = prev_x, prev_y
+                anim["move_tx"], anim["move_ty"] = tgt_x, tgt_y
+                sa["ground_y"] = ground_plane
+                if not is_smooth:
+                    if not sa["hidden"] and pos in ("mid", "mid_top", "enemy", "target"):
+                        d_col = ACCENT_RED if s_info.get("fx") == "burst" else ACCENT_GOLD
+                        self._arena_fx.append({"kind": "dash_line", "x0": prev_x, "y0": prev_y - 50, "x1": tgt_x, "y1": tgt_y - 50, "elapsed": 0.0, "duration": 0.28, "color": d_col})
+                    sa["cur_x"], sa["cur_y"] = tgt_x, tgt_y
+
                 anim["lunge_sx"], anim["lunge_tx"] = tgt_x, tgt_x + sign * float(s_info.get("lunge", 0.0))
                 anim["step_s"], anim["step_e"] = s_start, s_end
                 kb_dist = float(s_info.get("knockback", 0.0))
@@ -3987,22 +4202,38 @@ class GameWindow:
                     anim["kb_s"], anim["kb_e"], anim["kb_active"] = s_start, s_end, True
                 else:
                     anim["kb_active"] = False
-                if s_info.get("fx"):
-                    fxt = st if (st is not None and st is not sa) else sa
-                    if s_info["fx"] == "spark" and st is not None:
-                        fx_x, fx_y, fxk, fxc = (sa["cur_x"] + st["cur_x"]) / 2.0, st["cur_y"] - 70, "clash_spark", ACCENT_GOLD
-                    elif s_info["fx"] == "burst":
-                        fx_x, fx_y, fxk, fxc = fxt["cur_x"], fxt["cur_y"] - 72, "heavy_burst", ACCENT_RED
+
+                fx_name = s_info.get("fx")
+                if fx_name:
+                    if fx_name in ("charge", "charge_strong"):
+                        self._arena_fx.append({
+                            "kind": fx_name, "x": tgt_x, "y": tgt_y - 72,
+                            "elapsed": 0.0, "duration": max(0.25, s_end - s_start),
+                            "color": ACCENT_RED if fx_name == "charge_strong" else ACCENT_GOLD,
+                        })
                     else:
-                        fx_x, fx_y, fxk, fxc = fxt["cur_x"], fxt["cur_y"] - 72, "slash_hit", ACCENT_GOLD
-                    self._arena_fx.append({"kind": fxk, "x": fx_x, "y": fx_y, "elapsed": 0.0, "duration": 0.30, "color": fxc})
+                        fxt = st if (st is not None and st is not sa) else sa
+                        if fx_name == "spark" and st is not None:
+                            fx_x, fx_y, fxk, fxc = (sa["cur_x"] + st["cur_x"]) / 2.0, st["cur_y"] - 70, "clash_spark", ACCENT_GOLD
+                        elif fx_name == "burst":
+                            fx_x, fx_y, fxk, fxc = fxt["cur_x"], fxt["cur_y"] - 72, "heavy_burst", ACCENT_RED
+                        else:
+                            fx_x, fx_y, fxk, fxc = fxt["cur_x"], fxt["cur_y"] - 72, "slash_hit", ACCENT_GOLD
+                        self._arena_fx.append({"kind": fxk, "x": fx_x, "y": fx_y, "elapsed": 0.0, "duration": 0.30, "color": fxc})
 
             sub_p = _ease_out_cubic((t - anim["step_s"]) / max(0.01, anim["step_e"] - anim["step_s"]))
-            sa["cur_x"] = anim["lunge_sx"] + (anim["lunge_tx"] - anim["lunge_sx"]) * sub_p
+            if anim.get("smooth_move"):
+                sa["cur_x"] = anim["move_sx"] + (anim["move_tx"] - anim["move_sx"]) * sub_p
+                sa["cur_y"] = anim["move_sy"] + (anim["move_ty"] - anim["move_sy"]) * sub_p
+            elif abs(anim["lunge_tx"] - anim["lunge_sx"]) > 0.1:
+                sa["cur_x"] = anim["lunge_sx"] + (anim["lunge_tx"] - anim["lunge_sx"]) * sub_p
             if anim["kb_active"] and st is not None:
                 kb_p = _ease_out_cubic((t - anim["kb_s"]) / max(0.01, anim["kb_e"] - anim["kb_s"]))
                 st["cur_x"] = anim["kb_sx"] + (anim["kb_tx"] - anim["kb_sx"]) * kb_p
             if t >= dur:
+                sa["hidden"] = False
+                if anim.get("smooth_move"):
+                    sa["cur_x"], sa["cur_y"] = anim["move_tx"], anim["move_ty"]
                 if anim["kb_active"] and st is not None:
                     st["cur_x"] = anim["kb_tx"]
                 self._active_anim = None
@@ -4011,10 +4242,15 @@ class GameWindow:
         elif kind == "hit_impact":
             k, st = _ease_out_cubic(t / dur), anim["st"]
             st["cur_x"] = anim["sx"] + (anim["tx"] - anim["sx"]) * k
+            for nst, nsx, ntx in anim.get("nearby_movers", ()):
+                nst["cur_x"] = nsx + (ntx - nsx) * k
             if t >= dur:
                 st["cur_x"] = anim["tx"]
                 if not st["char"].alive:
                     st["pose"] = "retire"
+                for nst, _, ntx in anim.get("nearby_movers", ()):
+                    nst["cur_x"] = ntx
+                    nst["pose"] = "idle" if nst["char"].alive else "retire"
                 self._active_anim = None
                 self._anim_event.set()
 
@@ -4234,6 +4470,8 @@ class GameWindow:
 
         for st in ordered:
             c: Character = st["char"]
+            if st.get("hidden", False):
+                continue
             pose = st["pose"] if c.alive else "retire"
             alpha = float(st.get("opacity", 1.0))
             is_faded = alpha < 0.85
@@ -4301,7 +4539,6 @@ class GameWindow:
             if st["speech_text"] and now <= st["speech_until"]:
                 self._draw_speech_text(cv, dx, hud_top_y - 10, st["speech_text"], cw)
 
-            # 血条、名字与状态始终锚定在角色实际当前脚下位置，避免与角色站位分离
             hx, hy = dx_base, ground_shadow_y + 14 * z
 
             cv.create_text(hx, hy, text=c.name if c.alive else f"{c.name}[阵亡]",
@@ -4375,6 +4612,19 @@ class GameWindow:
                 sx0, sy0 = self._cam_transform(fx["x0"], fx["y0"], cw, ch, ox, oy)
                 sx1, sy1 = self._cam_transform(fx["x1"], fx["y1"], cw, ch, ox, oy)
                 cv.create_line(sx0, sy0, sx1, sy1, fill=fx["color"], width=max(1, int(4 * (1 - p))), dash=(6, 4))
+            elif fk in ("charge", "charge_strong"):
+                x0, y0 = self._cam_transform(fx["x"], fx["y"], cw, ch, ox, oy)
+                r = (76.0 * (1.0 - 0.65 * p) + 18.0) * z
+                wl = max(2, int((5 if fk == "charge_strong" else 3) * (0.4 + 0.6 * p)))
+                cv.create_oval(x0 - r, y0 - r * 0.45, x0 + r, y0 + r * 0.45, outline=fx["color"], width=wl)
+                if fk == "charge_strong":
+                    r2 = (44.0 + 38.0 * p) * z
+                    cv.create_oval(x0 - r2, y0 - r2 * 0.45, x0 + r2, y0 + r2 * 0.45, outline="#FFE082", width=max(1, int(3 * (1 - p))))
+            elif fk == "shockwave_ring":
+                x0, y0 = self._cam_transform(fx["x"], fx["y"], cw, ch, ox, oy)
+                r = (35.0 + 260.0 * p) * z
+                wl = max(1, int(6 * (1.0 - p)))
+                cv.create_oval(x0 - r, y0 - r * 0.38, x0 + r, y0 + r * 0.38, outline=fx["color"], width=wl)
 
         if self._inspect_state is not None:
             inspect_hover = self._draw_inspect_overlay(cv, cw, ch, inspected_anchor)
@@ -4716,17 +4966,11 @@ class GameWindow:
                     is_lit = is_pinned or is_hovered
 
                     if is_pinned:
-                        bg_fill = (58, 42, 24, 210)
-                        bd_col = (255, 214, 102, 255)
-                        glow_col = "#FFD666"
+                        bg_fill, bd_col, glow_col = (58, 42, 24, 210), (255, 214, 102, 255), "#FFD666"
                     elif is_hovered:
-                        bg_fill = (44, 38, 62, 200)
-                        bd_col = (212, 168, 255, 255)
-                        glow_col = "#D4A8FF"
+                        bg_fill, bd_col, glow_col = (44, 38, 62, 200), (212, 168, 255, 255), "#D4A8FF"
                     else:
-                        bg_fill = (24, 24, 33, 155)
-                        bd_col = (74, 70, 82, 160)
-                        glow_col = None
+                        bg_fill, bd_col, glow_col = (24, 24, 33, 155), (74, 70, 82, 160), None
 
                     if is_lit:
                         draw.rounded_rectangle((tx0 - 2, ty0 - 2, tx1 + 2, ty1 + 2), radius=8, outline=(bd_col[0], bd_col[1], bd_col[2], 125), width=3)
@@ -4736,8 +4980,7 @@ class GameWindow:
                         draw.rounded_rectangle((tx0 + 4, ty0 + 4, tx0 + 36, ty0 + 20), radius=3, fill=(232, 186, 90, 240))
                         self._pil_draw_text_shadow(draw, (tx0 + 20, ty0 + 12), "固定", f_name, (20, 14, 8, 255), anchor="mm", shadow=(0, 0, 0, 0))
 
-                    cx = tx0 + tile_w * 0.54
-                    cy = ty0 + 54.0
+                    cx, cy = tx0 + tile_w * 0.54, ty0 + 54.0
 
                     bonus_txt = self._format_skill_coin_bonus(sk)
                     _, badge_fill, badge_bd = self._format_slot_skill_badge(sk)
@@ -4746,9 +4989,7 @@ class GameWindow:
                     draw.rounded_rectangle((bx0, by0, bx1, by1), radius=4, fill=(*badge_fill, 245), outline=_hex_to_rgb(badge_bd) + (255,), width=1)
                     self._pil_draw_text_shadow(draw, (cx, (by0 + by1) / 2.0), bonus_txt, f_coin, (255, 246, 224, 255), anchor="mm")
 
-                    base_txt = str(int(sk.base_power))
-                    left_x = cx - slot_sz * 0.5 - 6.0
-                    self._pil_draw_text_shadow(draw, (left_x, cy), base_txt, f_base, (245, 236, 214, 255), anchor="rm")
+                    self._pil_draw_text_shadow(draw, (cx - slot_sz * 0.5 - 6.0, cy), str(int(sk.base_power)), f_base, (245, 236, 214, 255), anchor="rm")
 
                     slot_img = self._render_slot_rgba(slot_sz, sk, True, is_lit, glow_col=glow_col)
                     if slot_img is not None:
@@ -4773,17 +5014,13 @@ class GameWindow:
                         if n_coins <= max_per_row:
                             c_start = cx - ((n_coins - 1) * step_c) / 2.0
                             for ci, coin_obj in enumerate(coins):
-                                is_unb = bool(coin_obj.unbreakable or sk.unbreakable)
-                                self._draw_coin_circle_pil(draw, c_start + ci * step_c, coin_y, r_coin, is_unb)
+                                self._draw_coin_circle_pil(draw, c_start + ci * step_c, coin_y, r_coin, bool(coin_obj.unbreakable or sk.unbreakable))
                         else:
-                            row1 = coins[:max_per_row]
-                            row2 = coins[max_per_row:max_per_row * 2]
-                            for r_i, sub in enumerate((row1, row2)):
+                            for r_i, sub in enumerate((coins[:max_per_row], coins[max_per_row:max_per_row * 2])):
                                 c_start = cx - ((len(sub) - 1) * step_c) / 2.0
                                 yy = coin_y - 3.0 + r_i * (r_coin * 2.2)
                                 for ci, coin_obj in enumerate(sub):
-                                    is_unb = bool(coin_obj.unbreakable or sk.unbreakable)
-                                    self._draw_coin_circle_pil(draw, c_start + ci * step_c, yy, r_coin, is_unb)
+                                    self._draw_coin_circle_pil(draw, c_start + ci * step_c, yy, r_coin, bool(coin_obj.unbreakable or sk.unbreakable))
 
                     disp_name = sk.name if len(sk.name) <= 7 else (sk.name[:6] + "…")
                     name_col = (255, 224, 130, 255) if is_lit else ((186, 212, 255, 240) if entry["source"] != "template" else (228, 226, 218, 235))
@@ -4796,8 +5033,7 @@ class GameWindow:
             total_h = pad_y
             for p in passives_list:
                 trig = bool(self.engine and hasattr(p, "is_triggered") and p.is_triggered(self.engine, char))
-                desc = self._get_passive_desc(p)
-                lines = self._wrap_pil_text(draw, desc, f_pas_body, card_w - 28)
+                lines = self._wrap_pil_text(draw, self._get_passive_desc(p), f_pas_body, card_w - 28)
                 card_h = 46 + max(1, len(lines)) * 18 + 14
                 measured_cards.append((p, trig, lines, card_h))
                 total_h += card_h + 10
@@ -4836,8 +5072,7 @@ class GameWindow:
         sb_rect = None
         thumb_rect = None
         if content_h > view_h:
-            sb_x0 = view_w - sb_w - 2
-            sb_x1 = view_w - 2
+            sb_x0, sb_x1 = view_w - sb_w - 2, view_w - 2
             sb_rect = (sb_x0, 4, sb_x1, view_h - 4)
             draw.rounded_rectangle(sb_rect, radius=4, fill=(14, 14, 18, 190), outline=(76, 62, 46, 180))
             track_h = max(20, view_h - 8)
@@ -4849,12 +5084,9 @@ class GameWindow:
 
         photo = ImageTk.PhotoImage(img)
         meta = {
-            "hit_items": hit_items,
-            "content_h": content_h,
-            "max_scroll": float(max(0, content_h - view_h)),
-            "eff_scroll": eff_scroll,
-            "sb_rect": sb_rect,
-            "thumb_rect": thumb_rect,
+            "hit_items": hit_items, "content_h": content_h,
+            "max_scroll": float(max(0, content_h - view_h)), "eff_scroll": eff_scroll,
+            "sb_rect": sb_rect, "thumb_rect": thumb_rect,
         }
         if len(self._inspect_panel_cache) > 24:
             self._inspect_panel_cache.clear()
@@ -4889,8 +5121,7 @@ class GameWindow:
 
         probe = Image.new("RGBA", (card_w, 10), (0, 0, 0, 0))
         pdraw = ImageDraw.Draw(probe)
-        desc = self._get_skill_desc(sk)
-        desc_lines = self._wrap_pil_text(pdraw, desc, f_body, card_w - 52)
+        desc_lines = self._wrap_pil_text(pdraw, self._get_skill_desc(sk), f_body, card_w - 52)
 
         coins = getattr(sk, "coins", []) or []
         coin_detail = ""
@@ -4960,8 +5191,7 @@ class GameWindow:
         self._pil_draw_text_shadow(draw, (rx, 106), f"公式: {sk.format_formula()}   |   阶位: {sk.tier}", f_sub, (232, 186, 90, 255), anchor="lm")
         self._pil_draw_text_shadow(draw, (rx, 134), " · ".join(flags), f_tag, (118, 212, 166, 255), anchor="lm")
         if sk.tags:
-            tags_s = "标签: " + " / ".join(sorted(sk.tags))
-            self._pil_draw_text_shadow(draw, (rx, 160), tags_s[:36], f_tag, (186, 162, 240, 240), anchor="lm")
+            self._pil_draw_text_shadow(draw, (rx, 160), ("标签: " + " / ".join(sorted(sk.tags)))[:36], f_tag, (186, 162, 240, 240), anchor="lm")
 
         dy_det = 182
         for dl in detail_lines:
@@ -4989,11 +5219,8 @@ class GameWindow:
 
         photo = ImageTk.PhotoImage(img)
         meta = {
-            "card_w": card_w,
-            "card_h": card_h,
-            "max_scroll": max_d_scroll,
-            "eff_scroll": eff_d_scroll,
-            "close_btn_rect": close_btn_rect,
+            "card_w": card_w, "card_h": card_h,
+            "max_scroll": max_d_scroll, "eff_scroll": eff_d_scroll, "close_btn_rect": close_btn_rect,
         }
         if len(self._inspect_detail_cache) > 24:
             self._inspect_detail_cache.clear()
@@ -5017,8 +5244,7 @@ class GameWindow:
         undo_action: Optional[Action] = state.get("undo_action")
 
         panel_w = min(780, max(440, int(cw * 0.45)))
-        panel_y0 = 56
-        panel_y1 = ch - 18
+        panel_y0, panel_y1 = 56, ch - 18
         panel_h = max(320, panel_y1 - panel_y0)
         panel_x0 = 12 if panel_side == "left" else (cw - panel_w - 12)
         panel_x1 = panel_x0 + panel_w
@@ -5031,8 +5257,7 @@ class GameWindow:
             cv.create_rectangle(panel_x0, panel_y0, panel_x1, panel_y1, fill="#131620", stipple="gray75", outline="#A88248", width=2)
 
         hdr_x0, hdr_y0, hdr_x1 = panel_x0 + 16, panel_y0 + 14, panel_x1 - 16
-        team_col = _char_team_color(char)
-        team_tag = _char_team_tag(char)
+        team_col, team_tag = _char_team_color(char), _char_team_tag(char)
 
         mp = self._arena_mouse_pos
         hover_any = False
@@ -5057,37 +5282,32 @@ class GameWindow:
 
         cv.create_rectangle(hdr_x0, hdr_y0 + 3, hdr_x0 + 44, hdr_y0 + 23, fill="#1E2230", outline=team_col, width=1)
         cv.create_text(hdr_x0 + 22, hdr_y0 + 13, text=team_tag, fill=team_col, font=(FONT_NAME, 9, "bold"))
-        title_str = char.name if char.alive else f"{char.name} [阵亡]"
-        cv.create_text(hdr_x0 + 54, hdr_y0 + 14, text=title_str, fill="#F5E8CE", font=(FONT_NAME, 16, "bold"), anchor=tk.W)
+        cv.create_text(hdr_x0 + 54, hdr_y0 + 14, text=char.name if char.alive else f"{char.name} [阵亡]", fill="#F5E8CE", font=(FONT_NAME, 16, "bold"), anchor=tk.W)
 
         hp_y0 = hdr_y0 + 34
         hp_r = max(0.0, min(1.0, char.hp / max(1, char.max_hp)))
         cv.create_text(hdr_x0, hp_y0 + 9, text="♥ 体力", fill="#E0725E", font=(FONT_NAME, 10, "bold"), anchor=tk.W)
-        bar_x0 = hdr_x0 + 58
-        bar_x1 = min(hdr_x1 - 92, bar_x0 + 230)
+        bar_x0, bar_x1 = hdr_x0 + 58, min(hdr_x1 - 92, hdr_x0 + 288)
         cv.create_rectangle(bar_x0, hp_y0 + 2, bar_x1, hp_y0 + 16, fill="#1A1212", outline="#7A5236", width=1)
         if hp_r > 0:
             hp_fill = "#C9483B" if hp_r > 0.30 else "#E03848"
             cv.create_rectangle(bar_x0 + 1, hp_y0 + 3, bar_x0 + 1 + max(2.0, (bar_x1 - bar_x0 - 2) * hp_r), hp_y0 + 15, fill=hp_fill, outline="")
         cv.create_text(bar_x1 + 10, hp_y0 + 9, text=f"{char.hp} / {char.max_hp}", fill="#F5DEC0", font=("Consolas", 11, "bold"), anchor=tk.W)
 
-        tab_y0 = hp_y0 + 26
-        tab_h = 34
+        tab_y0, tab_h = hp_y0 + 26, 34
         tab_w = min(168, (panel_w - 48) // 2)
         tab_rects: Dict[str, Tuple[float, float, float, float]] = {}
 
         for ti, (t_key, t_lbl) in enumerate((("skills", "技能"), ("passives", "被动技能"))):
-            tx0 = hdr_x0 + ti * (tab_w + 10)
+            tx0, ty1 = hdr_x0 + ti * (tab_w + 10), tab_y0 + tab_h
             tx1 = tx0 + tab_w
-            ty1 = tab_y0 + tab_h
             is_act = (tab == t_key)
             t_hov = bool(mp is not None and tx0 <= mp[0] <= tx1 and tab_y0 <= mp[1] <= ty1)
             hover_any = hover_any or t_hov
             fill_c = "#2B2118" if is_act else ("#232533" if t_hov else "#181B24")
             bd_c = ACCENT_GOLD if is_act else ("#B4925A" if t_hov else "#5B4B38")
             cv.create_rectangle(tx0, tab_y0, tx1, ty1, fill=fill_c, outline=bd_c, width=2 if is_act else 1)
-            cv.create_text((tx0 + tx1) * 0.5, (tab_y0 + ty1) * 0.5, text=t_lbl,
-                           fill="#FFE6AE" if is_act else "#C7BEAE", font=(FONT_NAME, 11, "bold"))
+            cv.create_text((tx0 + tx1) * 0.5, (tab_y0 + ty1) * 0.5, text=t_lbl, fill="#FFE6AE" if is_act else "#C7BEAE", font=(FONT_NAME, 11, "bold"))
             if is_act:
                 mx = (tx0 + tx1) * 0.5
                 cv.create_polygon(mx - 6, ty1 + 2, mx + 6, ty1 + 2, mx, ty1 + 9, fill=ACCENT_GOLD, outline="")
@@ -5095,10 +5315,8 @@ class GameWindow:
 
         cv.create_line(hdr_x0, tab_y0 + tab_h + 11, hdr_x1, tab_y0 + tab_h + 11, fill="#745B3C", width=1)
 
-        view_x0 = panel_x0 + 10
-        view_y0 = tab_y0 + tab_h + 16
-        view_w = panel_w - 20
-        view_h = max(140, panel_y1 - view_y0 - 10)
+        view_x0, view_y0 = panel_x0 + 10, tab_y0 + tab_h + 16
+        view_w, view_h = panel_w - 20, max(140, panel_y1 - (tab_y0 + tab_h + 16) - 10)
         view_rect = (view_x0, view_y0, view_x0 + view_w, view_y0 + view_h)
 
         skill_rects: List[Tuple[int, Dict[str, Any], float, float, float, float]] = []
@@ -5109,10 +5327,7 @@ class GameWindow:
 
         if _HAS_PIL and Image is not None and ImageTk is not None:
             vp_photo, vp_meta = self._render_inspect_viewport_pil(
-                char=char,
-                tab=tab,
-                view_w=view_w,
-                view_h=view_h,
+                char=char, tab=tab, view_w=view_w, view_h=view_h,
                 scroll_y=float(state["scroll_y"]),
                 hovered_idx=state.get("hovered_skill_idx"),
                 pinned_idx=state.get("pinned_skill_idx"),
@@ -5139,8 +5354,7 @@ class GameWindow:
                 thumb_canvas_rect = (view_x0 + tx0, view_y0 + ty0, view_x0 + tx1, view_y0 + ty1)
 
             if tab == "skills":
-                pinned_idx = state.get("pinned_skill_idx")
-                hovered_idx = state.get("hovered_skill_idx")
+                pinned_idx, hovered_idx = state.get("pinned_skill_idx"), state.get("hovered_skill_idx")
                 show_idx = pinned_idx if pinned_idx is not None else hovered_idx
                 skills_all = self._get_inspect_skills(char)
                 if show_idx is not None and 0 <= show_idx < len(skills_all):
@@ -5150,20 +5364,13 @@ class GameWindow:
                     max_card_h = max(360, min(int(ch * 0.70), ch - dy0 - 24))
                     min_card_h = max(340, int(ch * 0.46))
                     det_photo, det_meta = self._render_inspect_detail_pil(
-                        entry=entry,
-                        card_w=card_w,
-                        min_h=min_card_h,
-                        max_h=max_card_h,
-                        is_pinned=(pinned_idx is not None),
-                        detail_scroll_y=float(state.get("detail_scroll_y", 0.0)),
+                        entry=entry, card_w=card_w, min_h=min_card_h, max_h=max_card_h,
+                        is_pinned=(pinned_idx is not None), detail_scroll_y=float(state.get("detail_scroll_y", 0.0)),
                     )
                     state["detail_max_scroll"] = det_meta["max_scroll"]
                     state["detail_scroll_y"] = det_meta["eff_scroll"]
 
-                    if panel_side == "left":
-                        dx0 = min(cw - det_meta["card_w"] - 22, panel_x1 + 12)
-                    else:
-                        dx0 = max(22, panel_x0 - det_meta["card_w"] - 12)
+                    dx0 = min(cw - det_meta["card_w"] - 22, panel_x1 + 12) if panel_side == "left" else max(22, panel_x0 - det_meta["card_w"] - 12)
                     cv.create_image(dx0, dy0, image=det_photo, anchor=tk.NW)
                     setattr(cv, "_inspect_det_ref", det_photo)
                     detail_rect = (dx0, dy0, dx0 + det_meta["card_w"], dy0 + det_meta["card_h"])
@@ -5183,18 +5390,13 @@ class GameWindow:
             ax = cw * (0.735 if state["char_side"] == "right" else 0.265)
             ay = ch * 0.64
 
-        if panel_side == "left":
-            ax = max(panel_x1 + 120.0, min(cw - 120.0, ax))
-        else:
-            ax = max(120.0, min(panel_x0 - 120.0, ax))
+        ax = max(panel_x1 + 120.0, min(cw - 120.0, ax)) if panel_side == "left" else max(120.0, min(panel_x0 - 120.0, ax))
 
         if statuses:
-            box_sz = 44
-            gap_s = 14
+            box_sz, gap_s = 44, 14
             per_row = max(3, min(6, len(statuses)))
             row_w = per_row * box_sz + (per_row - 1) * gap_s
-            start_sx = ax - row_w * 0.5
-            start_sy = min(ch - 135.0, ay + 12.0)
+            start_sx, start_sy = ax - row_w * 0.5, min(ch - 135.0, ay + 12.0)
 
             cv.create_text(ax, start_sy - 2, text="当前状态（点击图标查看效果）", fill="#D6C6A8", font=(FONT_NAME, 8, "bold"))
             start_sy += 12.0
@@ -5203,8 +5405,7 @@ class GameWindow:
                 sr, sc = divmod(si, per_row)
                 bx0 = start_sx + sc * (box_sz + gap_s)
                 by0 = start_sy + sr * (box_sz + 24)
-                bx1 = bx0 + box_sz
-                by1 = by0 + box_sz
+                bx1, by1 = bx0 + box_sz, by0 + box_sz
                 if by1 > ch - 6:
                     break
 
@@ -5236,14 +5437,9 @@ class GameWindow:
         self._inspect_ui_rects = {
             "panel": (panel_x0, panel_y0, panel_x1, panel_y1),
             "close": (close_x0, close_y0, close_x1, close_y1),
-            "undo": undo_rect,
-            "tabs": tab_rects,
-            "viewport": view_rect,
-            "skills": skill_rects,
-            "scrollbar": sb_canvas_rect,
-            "thumb": thumb_canvas_rect,
-            "detail": detail_rect,
-            "detail_close": detail_close_rect,
+            "undo": undo_rect, "tabs": tab_rects, "viewport": view_rect,
+            "skills": skill_rects, "scrollbar": sb_canvas_rect, "thumb": thumb_canvas_rect,
+            "detail": detail_rect, "detail_close": detail_close_rect,
         }
         return hover_any
 
@@ -5261,10 +5457,8 @@ class GameWindow:
     ) -> None:
         if tab == "skills":
             skills_all = self._get_inspect_skills(char)
-            cols = 3
-            gap = 10
-            tw = (vw - gap * (cols + 1)) / cols
-            th = 115
+            cols, gap = 3, 10
+            tw, th = (vw - gap * (cols + 1)) / cols, 115
             rows = max(1, math.ceil(len(skills_all) / cols))
             state["max_scroll"] = float(max(0, rows * (th + gap) - vh))
             sc = max(0.0, min(state["max_scroll"], float(state["scroll_y"])))
@@ -5346,20 +5540,11 @@ class GameWindow:
 
         for st in statuses:
             is_focus = (focus_status_name is not None and st.name == focus_status_name)
-            if st.is_debuff:
-                cat_txt, cat_col = "[减益]", ACCENT_RED
-            elif st.is_buff:
-                cat_txt, cat_col = "[增益]", ACCENT_GREEN
-            else:
-                cat_txt, cat_col = "[特殊]", ACCENT_GOLD
+            cat_txt, cat_col = ("[减益]", ACCENT_RED) if st.is_debuff else (("[增益]", ACCENT_GREEN) if st.is_buff else ("[特殊]", ACCENT_GOLD))
 
             card = tk.Frame(
-                inner,
-                bg="#211814" if is_focus else "#1A1411",
-                padx=12,
-                pady=10,
-                highlightbackground=ACCENT_GOLD if is_focus else "#705336",
-                highlightthickness=2 if is_focus else 1,
+                inner, bg="#211814" if is_focus else "#1A1411", padx=12, pady=10,
+                highlightbackground=ACCENT_GOLD if is_focus else "#705336", highlightthickness=2 if is_focus else 1,
             )
             card.pack(fill=tk.X, padx=4, pady=5)
 
@@ -5379,33 +5564,17 @@ class GameWindow:
                 tk.Label(top_row, text="★ 当前选中", bg=card.cget("bg"), fg=ACCENT_GOLD, font=(FONT_NAME, 9, "bold")).pack(side=tk.LEFT, padx=8)
             tk.Label(top_row, text=f"层数  {st.stacks}", bg=card.cget("bg"), fg="#FFE082", font=(FONT_NAME, 11, "bold")).pack(side=tk.RIGHT)
 
-            desc_lbl = tk.Label(
-                card,
-                text=self._get_status_desc(st),
-                bg=card.cget("bg"),
-                fg="#E2D9CB",
-                font=(FONT_NAME, 10),
-                wraplength=460,
-                justify=tk.LEFT,
-                anchor="w",
-            )
-            desc_lbl.pack(fill=tk.X, padx=(46, 0), pady=(6, 0))
+            tk.Label(
+                card, text=self._get_status_desc(st), bg=card.cget("bg"), fg="#E2D9CB",
+                font=(FONT_NAME, 10), wraplength=460, justify=tk.LEFT, anchor="w",
+            ).pack(fill=tk.X, padx=(46, 0), pady=(6, 0))
 
         foot = tk.Frame(dlg, bg="#191310", padx=18, pady=12)
         foot.pack(fill=tk.X)
         tk.Button(
-            foot,
-            text="✓  确认 [Esc]",
-            command=self._close_ingame_modal,
-            bg="#E3D5BA",
-            fg="#1B140E",
-            activebackground=ACCENT_GOLD,
-            activeforeground="#111",
-            relief=tk.FLAT,
-            padx=20,
-            pady=7,
-            font=(FONT_NAME, 10, "bold"),
-            cursor="hand2",
+            foot, text="✓  确认 [Esc]", command=self._close_ingame_modal, bg="#E3D5BA", fg="#1B140E",
+            activebackground=ACCENT_GOLD, activeforeground="#111", relief=tk.FLAT,
+            padx=20, pady=7, font=(FONT_NAME, 10, "bold"), cursor="hand2",
         ).pack(fill=tk.X)
 
     def _draw_speech_text(self, cv: tk.Canvas, cx: float, bottom_y: float, text: str, cw: float) -> None:
@@ -5872,6 +6041,8 @@ class GameWindow:
                     self._selection_phase_active = True
                     self._turn_blackout_hold = False
                     self._turn_blackout_state = None
+                    self._turn_clash_time = 0.0
+                    self._clash_in_progress = False
                     self._clash_hud_states.clear()
                     if self._inspect_state is None:
                         self._cam_mode, self._cam_targets = "idle", []
@@ -5890,6 +6061,14 @@ class GameWindow:
                     self._handle_clash_hud_step(payload)
                 elif kind == "clash_hud_finalize":
                     self._handle_clash_hud_finalize(payload)
+                elif kind == "solo_hud_init":
+                    self._handle_solo_hud_init(payload)
+                elif kind == "solo_hud_begin":
+                    self._handle_solo_hud_begin(payload)
+                elif kind == "solo_hud_step":
+                    self._handle_solo_hud_step(payload)
+                elif kind == "solo_hud_finalize":
+                    self._handle_solo_hud_finalize(payload)
                 elif kind == "clash_hud_remove":
                     ch_rm = payload.get("char")
                     if ch_rm is not None:
@@ -5920,7 +6099,7 @@ class GameWindow:
                     self._waiting_clash_coin = False
                     self._hide_roll_pill()
                     for st in self._arena_actors.values():
-                        st["z_order"], st["frame_idx"], st["opacity"] = 0, 0, 1.0
+                        st["z_order"], st["frame_idx"], st["opacity"], st["hidden"] = 0, 0, 1.0, False
                         st["pose"] = "idle" if st["char"].alive else "retire"
                 elif kind == "speech":
                     self._set_actor_speech(payload["char"], payload["text"])
@@ -5962,14 +6141,39 @@ class GameWindow:
         finally:
             self.root.after(20, self._poll_ui_queue)
 
-    # ---- 头顶拼点 HUD 队列事件处理器 ----
+    # ---- 头顶拼点/单方面技能 HUD 队列事件处理器 ----
+    def _step_hud_coins(self, dt: float) -> None:
+        if not self._clash_hud_states:
+            return
+        for hud in self._clash_hud_states.values():
+            for cinfo in hud.get("coins", ()):
+                if cinfo.get("state") == "flipping":
+                    cinfo["flip_elapsed"] = float(cinfo.get("flip_elapsed", 0.0)) + dt
+                    dur = max(0.05, float(cinfo.get("flip_dur", 0.40)))
+                    if cinfo["flip_elapsed"] >= dur:
+                        cinfo["state"] = "heads" if cinfo.get("result_heads") else "tails"
+                        if "target_total" in cinfo:
+                            hud["current_val"] = int(cinfo["target_total"])
+
+    @staticmethod
+    def _build_hud_coins_list(coins_meta: List[Dict[str, Any]], pre_state: str = "unrevealed") -> List[Dict[str, Any]]:
+        return [
+            {
+                "state": pre_state,
+                "unbreakable": bool(cm.get("unbreakable", False)),
+                "value": int(cm.get("value", 0)),
+                "flip_elapsed": 0.0,
+                "flip_dur": 0.40,
+                "result_heads": False,
+            }
+            for cm in coins_meta
+        ]
+
     def _handle_clash_hud_init(self, data: Dict[str, Any]) -> None:
         self._waiting_clash_coin = False
         if not self._paused:
             self.phase_lbl.config(text="[双方拼点掷骰]", fg=ACCENT_GOLD)
-        if not (self.engine and self.engine.auto_roll):
-            pass
-        else:
+        if self.engine and self.engine.auto_roll:
             self._hide_roll_pill()
 
         for key_c, key_sk, key_base, key_coins in (
@@ -5981,26 +6185,19 @@ class GameWindow:
             if ch_obj is None or sk is None:
                 continue
             coins_meta: List[Dict[str, Any]] = list(data.get(key_coins) or ())
-            bonus_txt = self._format_coins_meta_bonus(coins_meta)
             self._clash_hud_states[id(ch_obj)] = {
                 "char": ch_obj,
                 "skill": sk,
                 "current_val": int(data.get(key_base, sk.base_power)),
-                "bonus_txt": bonus_txt,
-                "coins": [
-                    {
-                        "state": "unrevealed",
-                        "unbreakable": bool(cm.get("unbreakable", False)),
-                        "value": int(cm.get("value", 0)),
-                    }
-                    for cm in coins_meta
-                ],
+                "bonus_txt": self._format_coins_meta_bonus(coins_meta),
+                "coins": self._build_hud_coins_list(coins_meta),
             }
 
     def _handle_clash_hud_step(self, data: Dict[str, Any]) -> None:
         self._waiting_clash_coin = False
         self._hide_roll_pill()
         step_idx = int(data.get("step_idx", 0))
+        flip_dur = max(0.08, float(data.get("flip_dur", 0.40)))
         for key_c, key_r in (("c1", "res1"), ("c2", "res2")):
             ch_obj = data.get(key_c)
             res = data.get(key_r)
@@ -6009,9 +6206,15 @@ class GameWindow:
             hud = self._clash_hud_states.get(id(ch_obj))
             if hud is None:
                 continue
-            hud["current_val"] = int(res["running_total"])
             if 0 <= step_idx < len(hud["coins"]):
-                hud["coins"][step_idx]["state"] = "heads" if res["triggered"] else "tails"
+                ci = hud["coins"][step_idx]
+                ci["state"] = "flipping"
+                ci["flip_elapsed"] = 0.0
+                ci["flip_dur"] = flip_dur
+                ci["result_heads"] = bool(res["triggered"])
+                ci["target_total"] = int(res["running_total"])
+            else:
+                hud["current_val"] = int(res["running_total"])
 
     def _handle_clash_hud_finalize(self, data: Dict[str, Any]) -> None:
         self._waiting_clash_coin = False
@@ -6022,7 +6225,81 @@ class GameWindow:
                 continue
             hud = self._clash_hud_states.get(id(ch_obj))
             if hud is not None:
+                for ci in hud.get("coins", ()):
+                    if ci.get("state") == "flipping":
+                        ci["state"] = "heads" if ci.get("result_heads") else "tails"
                 hud["current_val"] = int(data.get(key_f, hud["current_val"]))
+
+    def _handle_solo_hud_init(self, data: Dict[str, Any]) -> None:
+        ch_obj: Optional[Character] = data.get("actor")
+        sk: Optional[Skill] = data.get("skill")
+        if ch_obj is None or sk is None:
+            return
+        self._clash_hud_states.clear()
+        coins_meta = [
+            {"value": int(c.value), "probability": float(c.probability), "unbreakable": bool(c.unbreakable or sk.unbreakable)}
+            for c in getattr(sk, "coins", ())
+        ]
+        pre_roll = data.get("pre_roll")
+        self._clash_hud_states[id(ch_obj)] = {
+            "char": ch_obj,
+            "skill": sk,
+            "current_val": int(pre_roll if pre_roll is not None else sk.base_power),
+            "bonus_txt": self._format_coins_meta_bonus(coins_meta),
+            "coins": self._build_hud_coins_list(coins_meta),
+        }
+
+    def _handle_solo_hud_begin(self, data: Dict[str, Any]) -> None:
+        ch_obj: Optional[Character] = data.get("actor")
+        sk: Optional[Skill] = data.get("skill")
+        if ch_obj is None or sk is None:
+            return
+        self._waiting_coin = False
+        if not self._paused:
+            self.phase_lbl.config(text="[技能掷骰]", fg=ACCENT_GOLD)
+        if self.engine and self.engine.auto_roll:
+            self._hide_roll_pill()
+        coins_meta: List[Dict[str, Any]] = list(data.get("coins_meta") or ())
+        self._clash_hud_states[id(ch_obj)] = {
+            "char": ch_obj,
+            "skill": sk,
+            "current_val": int(data.get("base_power", sk.base_power)),
+            "bonus_txt": self._format_coins_meta_bonus(coins_meta),
+            "coins": self._build_hud_coins_list(coins_meta),
+        }
+
+    def _handle_solo_hud_step(self, data: Dict[str, Any]) -> None:
+        self._waiting_coin = False
+        self._hide_roll_pill()
+        ch_obj = data.get("actor")
+        if ch_obj is None:
+            return
+        hud = self._clash_hud_states.get(id(ch_obj))
+        if hud is None:
+            return
+        idx = int(data.get("coin_idx", 1)) - 1
+        if 0 <= idx < len(hud["coins"]):
+            ci = hud["coins"][idx]
+            ci["state"] = "flipping"
+            ci["flip_elapsed"] = 0.0
+            ci["flip_dur"] = 0.40
+            ci["result_heads"] = bool(data.get("triggered"))
+            ci["target_total"] = int(data.get("running_total", hud["current_val"]))
+        else:
+            hud["current_val"] = int(data.get("running_total", hud["current_val"]))
+
+    def _handle_solo_hud_finalize(self, data: Dict[str, Any]) -> None:
+        self._waiting_coin = False
+        self._hide_roll_pill()
+        ch_obj = data.get("actor")
+        if ch_obj is None:
+            return
+        hud = self._clash_hud_states.get(id(ch_obj))
+        if hud is not None:
+            for ci in hud.get("coins", ()):
+                if ci.get("state") == "flipping":
+                    ci["state"] = "heads" if ci.get("result_heads") else "tails"
+            hud["current_val"] = int(data.get("final_total", hud["current_val"]))
 
     def _render_wait_clash_coin(self, data: Dict[str, Any]) -> None:
         self._waiting_clash_coin = True
@@ -6034,9 +6311,7 @@ class GameWindow:
         self._coin_labels.clear()
         self.roll_score_lbl.config(text=f"第 {data['step_idx']}/{data['max_coins']} 枚")
         self.reveal_btn.config(
-            state=tk.NORMAL,
-            bg=ACCENT_GOLD,
-            fg="#111",
+            state=tk.NORMAL, bg=ACCENT_GOLD, fg="#111",
             text=f"揭晓双方第 {data['step_idx']}/{data['max_coins']} 枚硬币 [Space]",
         )
         if self._inspect_state is None:
@@ -6110,11 +6385,15 @@ class GameWindow:
         self._waiting_coin = True
         if not self._paused:
             self.phase_lbl.config(text="[等待揭晓硬币]", fg=ACCENT_GOLD)
-        idx = data["coin_idx"] - 1
-        if 0 <= idx < len(self._coin_labels):
-            self._coin_labels[idx].config(bg="#313650", fg=ACCENT_GOLD, text=" ? ")
-        self.reveal_btn.config(state=tk.NORMAL, bg=ACCENT_GOLD, fg="#111",
-                               text=f"揭晓第 {data['coin_idx']}/{data['total_coins']} 枚 ({data['value']:+d}, {int(data['probability']*100)}%) [Space]")
+        self.roll_actor_lbl.config(text=f"{data['actor']} [{data['skill']}]")
+        for w in self.coins_wrap.winfo_children():
+            w.destroy()
+        self._coin_labels.clear()
+        self.roll_score_lbl.config(text=f"第 {data['coin_idx']}/{data['total_coins']} 枚")
+        self.reveal_btn.config(
+            state=tk.NORMAL, bg=ACCENT_GOLD, fg="#111",
+            text=f"揭晓第 {data['coin_idx']}/{data['total_coins']} 枚 ({data['value']:+d}, {int(data['probability']*100)}%) [Space]",
+        )
         if self._inspect_state is None:
             self._show_roll_pill()
         else:
@@ -6640,6 +6919,9 @@ class GameWindow:
         self._clash_capture_active = False
         self._clash_captured_rolls.clear()
         self._clash_hud_states.clear()
+        self._solo_hud_actor_id = None
+        self._turn_clash_time = 0.0
+        self._clash_in_progress = False
         self._post_turn_end_pursuit_pending = False
         self._turn_blackout_hold = False
         self._turn_blackout_state = None
@@ -6651,6 +6933,7 @@ class GameWindow:
         self._hide_roll_pill()
         for st in self._arena_actors.values():
             st["opacity"] = 1.0
+            st["hidden"] = False
         self._update_pause_btn(False)
         self._update_mode_buttons()
         self._render_selected_chips([])
@@ -6688,6 +6971,9 @@ class GameWindow:
         self._clash_capture_active = False
         self._clash_captured_rolls.clear()
         self._clash_hud_states.clear()
+        self._solo_hud_actor_id = None
+        self._turn_clash_time = 0.0
+        self._clash_in_progress = False
         self._in_turn_end_phase = False
         self._turn_end_dot_hits = 0
         self._post_turn_end_pursuit_pending = False
