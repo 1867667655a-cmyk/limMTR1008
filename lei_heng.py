@@ -633,6 +633,29 @@ class CommanderSpecialSkill(CommanderSkillBase):
             target_type="all_enemies",
             clashable=False,
             is_aoe=True,
+            extra_data={
+                "skip_approach": True,
+                "anim_steps": [
+                    # 1) 原地两段蓄力（后续放入 charge_1 / charge_2 即可自动替换）
+                    {"pose": "charge_1", "fallback_pose": "windup", "pos": "self", "dur": 0.42, "fx": "charge", "cam": "actor", "cam_zoom": 1.44},
+                    {"pose": "charge_2", "fallback_pose": "windup", "pos": "self", "dur": 0.48, "fx": "charge_strong", "cam": "actor", "cam_zoom": 1.54},
+                    # 2) 衔接之前的攻击动作 + 起跳（镜头聚焦在雷横身上）
+                    {"pose": "windup", "pos": "self", "dur": 0.32, "knockback": 130, "fx": "spark", "cam": "actor", "cam_zoom": 1.42},
+                    {"pose": "skill5_mid", "pos": "self_air", "y_offset": -130, "smooth": True, "dur": 0.40, "cam": "actor", "cam_zoom": 1.40},
+                    # 3) 起跳立绘消失，镜头原地停留等待 1 秒
+                    {"hidden": True, "pos": "self_air", "y_offset": -130, "dur": 1.00, "cam": "hold"},
+                    # 4) 镜头转移到敌方身上
+                    {"hidden": True, "pos": "enemy", "dur": 0.38, "cam": "target", "cam_zoom": 1.42},
+                    # 5) 雷横现身劈下击中目标
+                    {"pose": "skill5_finisher", "hidden": False, "pos": "enemy", "dur": 0.36, "fx": "burst", "cam": "target", "cam_zoom": 1.44},
+                ],
+                "hit_knockback": 145,
+                "nearby_knockback": 105,
+                "nearby_radius": 460,
+                "hit_cam_mode": "wide",
+                "hit_cam_zoom": 0.88,
+                "heavy_hit": True,
+            },
             description=(
                 "• 不可拼点全体敌方群攻（极力 ≥ 50 层时下回合末自动追击释放）。\n"
                 "• 获得 3 层【斩切】（技能威力+2、全硬币不可摧毁、伤害+100%）；至多消耗 30 层【极力】，每消耗 10 层最终威力 +2。\n"
