@@ -40,3 +40,6 @@ fvv0+7上传的gui有bug,现已修复
 
 2026/12/19 23：09
 更新了多槽和中立单位，可通过定义action_slots设置行动槽数量
+
+2026/12/19 23：09
+优化多槽、新增玩家不可控单位接口修改了models.py、loader.py、combat.py、main.py
