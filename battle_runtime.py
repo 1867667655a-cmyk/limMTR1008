@@ -1250,7 +1250,7 @@ class BattleController:
     def _gui_manual_selector(self, engine: CombatEngine, char: Character, slot_idx: int, previous_selections: List[Action]) -> Action:
         self.check_abort()
         self.wait_if_paused()
-        usable = [sk for sk in char.get_usable_skills(engine) if sk.is_aoe or sk.clash_aoe or engine.get_selectable_targets(char, sk, for_ai=False)]
+        usable = [sk for sk in char.get_usable_skills(engine, slot_idx=slot_idx) if sk.is_aoe or sk.clash_aoe or engine.get_selectable_targets(char, sk, for_ai=False)]
         if not usable:
             self.post_event("log", f"[选技] {char.name} 无可用技能（本回合该槽位只能挨打）")
             return Action(actor=char, skill=None, targets=[], consume_from_hand=False)
