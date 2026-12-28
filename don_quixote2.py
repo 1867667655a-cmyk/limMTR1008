@@ -667,8 +667,8 @@ class HardbloodCloakSkill(Skill):
             skill_id="hardblood_cloak",
             name="硬血派斗篷",
             tier="SP",
-            base_power=9,
-            coins=[Coin(7, 0.5)],
+            base_power=5,
+            coins=[Coin(5, 0.5)],
             target_type="single_enemy",
             description=(
                 "9+7。拼点时至多消耗 5 血宴回复 10 生命；"
