@@ -82,7 +82,8 @@ def prompt_roster(n1: int, n2: int, n_neutral: int, char_dir: Path) -> List[Char
                     name_counts[base_name] = name_counts.get(base_name, 0) + 1
                     roster.append(char)
                     tag = "中立" if char.is_neutral else char.team
-                    print(f"  -> 已入场: [{tag}] {char.name} (HP: {char.hp}/{char.max_hp})")
+                    ctrl_info = " [不可操控]" if getattr(char, "is_uncontrollable", False) else ""
+                    print(f"  -> 已入场: [{tag}]{ctrl_info} {char.name} (HP: {char.hp}/{char.max_hp})")
                     break
                 except Exception as e:
                     print(f"  [加载失败] {e}")
@@ -109,24 +110,35 @@ def cli_manual_selector(
     slot_idx: int,
     previous_selections: List[Action],
 ) -> Action:
-    """文本交互选技：支持多行动槽、中立单位、选择攻击队友、速度拦截与多槽位二选一拼点"""
+    """文本交互选技：支持多行动槽独立技能库、中立单位、选择攻击队友、速度拦截与多槽位二选一拼点"""
     usable = [
         sk
-        for sk in char.get_usable_skills(engine)
+        for sk in char.get_usable_skills(engine, slot_idx=slot_idx)
         if sk.is_aoe or sk.clash_aoe or engine.get_selectable_targets(char, sk, for_ai=False)
     ]
 
     team_tag = "中立" if char.is_neutral else char.team
     slot_label = f"槽位 {slot_idx + 1}/{max(1, char.action_slots)}"
+    hand_desc = (
+        "∞"
+        if getattr(char, "infinite_skills", False)
+        else str(len(char.get_slot_skills(slot_idx)))
+    )
     print(
         f"\n>>> 轮到 [{team_tag}] {char.name} "
         f"(速度:{engine.get_speed(char)} | HP:{char.hp}/{char.max_hp} {engine.format_hp_percent(char)}) 选择技能 "
-        f"({slot_label} | 自动投掷: {'开启' if engine.auto_roll else '关闭'}):"
+        f"({slot_label} | 本槽余牌:{hand_desc} | 自动投掷: {'开启' if engine.auto_roll else '关闭'}):"
     )
     if previous_selections:
         print("  [本回合已选情报]")
         for act in previous_selections:
-            s_name = f"{act.skill.name}({act.skill.format_formula()})" if act.skill else "无技能(挨打)"
+            if act.skill:
+                s_name = f"{act.skill.name}({act.skill.format_formula()})"
+            elif act.extra.get("skipped") or getattr(act.actor, "is_uncontrollable", False):
+                s_name = "不使用技能(待机)"
+            else:
+                s_name = "无技能(挨打)"
+
             tgts = ",".join(
                 f"{t.name}[队友]"
                 if engine.is_ally(act.actor, t, include_self=False)
@@ -156,6 +168,9 @@ def cli_manual_selector(
         print(f"  [自身状态] {st_str}")
 
     if not usable:
+        if getattr(char, "allow_skip_action", False):
+            print("  当前无可用技能，本回合该槽位不使用任何技能（待机）。")
+            return Action.skip(char, reason="无可用技能")
         print("  当前无可用技能，本回合该槽位只能挨打。")
         return Action(actor=char, skill=None, targets=[], consume_from_hand=False)
 
@@ -163,12 +178,21 @@ def cli_manual_selector(
     for idx, sk in enumerate(usable):
         print(f"    {idx}: {sk.name} [阶:{sk.tier}] ({sk.format_formula()})")
 
+    can_skip = bool(getattr(char, "allow_skip_action", False))
+    prompt_text = (
+        "  请输入技能编号 (输入 s 跳过不使用技能，输入 a 可随时切换自动投掷): "
+        if can_skip
+        else "  请输入技能编号 (输入 a 可随时切换自动投掷): "
+    )
+
     while True:
-        raw = input("  请输入技能编号 (输入 a 可随时切换自动投掷): ").strip().lower()
+        raw = input(prompt_text).strip().lower()
         if raw in ("a", "auto", "t"):
             state = engine.toggle_auto_roll()
             print(f"  [系统] 自动投掷已{'开启' if state else '关闭'}！")
             continue
+        if can_skip and raw in ("s", "skip", "pass"):
+            return Action.skip(char)
         if raw.isdigit() and 0 <= int(raw) < len(usable):
             chosen_skill = usable[int(raw)]
             break
@@ -219,7 +243,12 @@ def cli_manual_selector(
     else:
         targets = _pick_single_target("选择目标", candidates)
 
-    act = Action(actor=char, skill=chosen_skill, targets=targets)
+    act = Action(
+        actor=char,
+        skill=chosen_skill,
+        targets=targets,
+        consume_from_hand=not getattr(char, "infinite_skills", False),
+    )
 
     if len(targets) == 1:
         tgt = targets[0]
@@ -295,9 +324,9 @@ def main() -> None:
     roster = prompt_roster(n1, n2, n_neutral, char_dir)
 
     print("\n选择操控方式:")
-    print("  1: 全员手动输入（P1、P2 与中立单位均由控制台手动选技）")
-    print("  2: P1 手动，P2 与中立单位自动AI")
-    print("  3: 全员自动AI推演")
+    print("  1: 全员手动输入（可操控的 P1、P2 与中立单位由控制台手动选技，不可操控角色按固定逻辑行动）")
+    print("  2: P1 手动，P2 与中立单位自动AI（不可操控角色按固定逻辑行动）")
+    print("  3: 全员自动AI推演（不可操控角色按固定逻辑行动）")
     mode = input("请输入模式编号 (默认 1): ").strip() or "1"
 
     auto_choice = input("是否开启【自动投掷】？(y 开启 / n 关闭手动逐枚按空格揭晓，默认 n): ").strip().lower()
@@ -315,7 +344,11 @@ def main() -> None:
         engine.manual_selector = cli_manual_selector
     elif mode == "2":
         def p1_manual_others_ai(eng, char, slot_idx, prev):
-            if not char.is_neutral and char.team == "P1":
+            if (
+                not getattr(char, "is_uncontrollable", False)
+                and not char.is_neutral
+                and char.team == "P1"
+            ):
                 return cli_manual_selector(eng, char, slot_idx, prev)
             return eng._default_ai_select(char, slot_idx, prev)
         engine.manual_selector = p1_manual_others_ai
