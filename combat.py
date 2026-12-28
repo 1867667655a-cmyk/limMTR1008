@@ -79,7 +79,7 @@ class CombatEngine:
         self.winner_team: Optional[str] = None
 
         self.manual_selector: Optional[
-            Callable[["CombatEngine", Character, int, List[Action]], Action]
+            Callable[["CombatEngine", Character, int, List[Action]], Optional[Action]]
         ] = None
 
         if characters:
@@ -90,24 +90,6 @@ class CombatEngine:
         if self.logger:
             self.logger(msg)
 
-    def say(
-        self,
-        speaker: Optional[Character],
-        text: str,
-        log: bool = True,
-    ) -> None:
-        if speaker is not None:
-            self.events.emit(
-                EventType.CHARACTER_SPEECH,
-                self,
-                speaker=speaker,
-                text=text,
-            )
-            if log:
-                self.log(f"[{speaker.name}] {text}")
-        elif log:
-            self.log(text)
-
     def toggle_auto_roll(self, enabled: Optional[bool] = None) -> bool:
         self.auto_roll = (not self.auto_roll) if enabled is None else bool(enabled)
         self.events.emit(EventType.AUTO_ROLL_TOGGLED, self, auto_roll=self.auto_roll)
@@ -115,6 +97,7 @@ class CombatEngine:
 
     def add_character(self, char: Character) -> None:
         char.action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+        char.ensure_slot_skills()
         char.is_neutral = bool(getattr(char, "is_neutral", False))
         if char.is_neutral:
             char.team = "中立"
@@ -130,10 +113,24 @@ class CombatEngine:
         slots: int,
         cancel_excess_selections: bool = False,
         exclude_action: Optional[Action] = None,
+        refill_new_slots: bool = True,
     ) -> int:
         new_slots = max(1, floor_val(slots))
         old_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+        existing_slot_keys = set(char.slot_skills.keys())
         char.action_slots = new_slots
+        char.ensure_slot_skills()
+
+        if (
+            refill_new_slots
+            and new_slots > old_slots
+            and self.round_num > 0
+            and char.skill_template
+        ):
+            for s_idx in range(old_slots, new_slots):
+                if s_idx not in existing_slot_keys and len(char.get_slot_skills(s_idx)) == 0:
+                    char.refill_skills(slot_idx=s_idx)
+
         if cancel_excess_selections and new_slots < old_slots:
             for act in self.current_turn_selections:
                 if (
@@ -799,10 +796,12 @@ class CombatEngine:
     ) -> Action:
         usable = [
             sk
-            for sk in char.get_usable_skills(self)
+            for sk in char.get_usable_skills(self, slot_idx=slot_idx)
             if self.get_selectable_targets(char, sk, for_ai=True)
         ]
         if not usable:
+            if getattr(char, "allow_skip_action", False):
+                return Action.skip(char)
             return Action(actor=char, skill=None, targets=[], consume_from_hand=False)
 
         skill = self.rng.choice(usable)
@@ -817,7 +816,12 @@ class CombatEngine:
         else:
             targets = [self.rng.choice(pool)]
 
-        act = Action(actor=char, skill=skill, targets=targets)
+        act = Action(
+            actor=char,
+            skill=skill,
+            targets=targets,
+            consume_from_hand=not getattr(char, "infinite_skills", False),
+        )
 
         if len(targets) == 1:
             interceptables = self.get_interceptable_actions(
@@ -906,15 +910,18 @@ class CombatEngine:
             if (
                 act.skill is not None
                 and act.consume_from_hand
+                and not getattr(act.actor, "infinite_skills", False)
                 and act.actor.alive
                 and not act.extra.get("_skip_undo_restore")
             ):
-                if act.skill not in act.actor.available_skills:
+                act_slot_idx = int(act.extra.get("_slot_idx", 0))
+                slot_pool = act.actor.get_slot_skills(act_slot_idx)
+                if act.skill not in slot_pool:
                     orig_idx = act.extra.pop("_hand_orig_idx", None)
-                    if isinstance(orig_idx, int) and 0 <= orig_idx <= len(act.actor.available_skills):
-                        act.actor.available_skills.insert(orig_idx, act.skill)
+                    if isinstance(orig_idx, int) and 0 <= orig_idx <= len(slot_pool):
+                        slot_pool.insert(orig_idx, act.skill)
                     else:
-                        act.actor.available_skills.append(act.skill)
+                        slot_pool.append(act.skill)
 
         self.log(f"[撤回选技] 已撤回 {target_action.actor.name} 的选技，请重新选择！")
         return rewind_order_idx
@@ -939,11 +946,22 @@ class CombatEngine:
                 else ""
             )
             team_label = "中立" if getattr(c, "is_neutral", False) else c.team
+            ctrl_tag = "[不可操控] " if getattr(c, "is_uncontrollable", False) else ""
             slot_str = f" | 行动槽:{c.action_slots}" if c.action_slots > 1 else ""
+            if getattr(c, "infinite_skills", False):
+                hand_str = "余牌:∞"
+            elif c.action_slots > 1:
+                counts = "/".join(
+                    f"槽{i + 1}:{len(c.get_slot_skills(i))}"
+                    for i in range(c.action_slots)
+                )
+                hand_str = f"余牌:{counts}"
+            else:
+                hand_str = f"余牌:{len(c.get_slot_skills(0))}"
             self.log(
-                f"  [{team_label}] {c.name} 速度:{self.get_speed(c)}{slot_str} "
+                f"  [{team_label}] {ctrl_tag}{c.name} 速度:{self.get_speed(c)}{slot_str} "
                 f"HP:{c.hp}/{c.max_hp}({self.format_hp_percent(c)}) "
-                f"(余牌:{len(c.available_skills)}){st_str}"
+                f"({hand_str}){st_str}"
             )
             p_str = c.format_triggered_passives(self)
             if p_str:
@@ -971,20 +989,50 @@ class CombatEngine:
         self.log(f"\n================ 第 {self.round_num} 轮 ================")
 
         for c in self.get_living_characters():
-            if len(c.available_skills) == 0:
-                ctx = self.events.emit(
-                    EventType.SKILL_DISTRIBUTE, self, character=c, should_refill=True
-                )
-                if not ctx.cancelled and ctx.data["should_refill"]:
-                    added = c.refill_skills()
-                    self.log(f"[技能分发] {c.name} 技能已用尽，补充 {len(added)} 个技能")
-            else:
+            c.ensure_slot_skills()
+            slots = max(1, floor_val(getattr(c, "action_slots", 1)))
+
+            if getattr(c, "infinite_skills", False):
+                for slot_idx in range(slots):
+                    if len(c.get_slot_skills(slot_idx)) == 0 and c.skill_template:
+                        c.refill_skills(slot_idx=slot_idx)
                 self.events.emit(
-                    EventType.SKILL_DISTRIBUTE, self, character=c, should_refill=False
+                    EventType.SKILL_DISTRIBUTE,
+                    self,
+                    character=c,
+                    slot_idx=None,
+                    should_refill=False,
+                    infinite_skills=True,
                 )
-                self.log(
-                    f"[技能分发] {c.name} 上轮仍有 {len(c.available_skills)} 个技能未用完，本轮不补充！"
-                )
+                continue
+
+            for slot_idx in range(slots):
+                slot_pool = c.get_slot_skills(slot_idx)
+                slot_tag = f"[槽位{slot_idx + 1}]" if slots > 1 else ""
+                if len(slot_pool) == 0:
+                    ctx = self.events.emit(
+                        EventType.SKILL_DISTRIBUTE,
+                        self,
+                        character=c,
+                        slot_idx=slot_idx,
+                        should_refill=True,
+                    )
+                    if not ctx.cancelled and ctx.data["should_refill"]:
+                        added = c.refill_skills(slot_idx=slot_idx)
+                        self.log(
+                            f"[技能分发] {c.name}{slot_tag} 技能已用尽，补充 {len(added)} 个技能"
+                        )
+                else:
+                    self.events.emit(
+                        EventType.SKILL_DISTRIBUTE,
+                        self,
+                        character=c,
+                        slot_idx=slot_idx,
+                        should_refill=False,
+                    )
+                    self.log(
+                        f"[技能分发] {c.name}{slot_tag} 上轮仍有 {len(slot_pool)} 个技能未用完，本轮不补充！"
+                    )
 
         self.events.emit(EventType.ROUND_START, self, round_num=self.round_num)
 
@@ -1046,17 +1094,32 @@ class CombatEngine:
 
                         prev_action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
                         selector = self.manual_selector
+                        has_custom_method = type(char).select_action is not Character.select_action
                         try:
-                            if char.ai_selector:
-                                action = char.ai_selector(
+                            if "action" in pre_ctx.data:
+                                raw_action = pre_ctx.data["action"]
+                            elif getattr(char, "fixed_selector", None) is not None:
+                                raw_action = char.fixed_selector(
                                     self, char, slot_idx, list(self.current_turn_selections)
                                 )
+                            elif char.ai_selector:
+                                raw_action = char.ai_selector(
+                                    self, char, slot_idx, list(self.current_turn_selections)
+                                )
+                            elif has_custom_method:
+                                raw_action = char.select_action(
+                                    self, slot_idx, list(self.current_turn_selections)
+                                )
+                            elif getattr(char, "is_uncontrollable", False):
+                                raw_action = self._default_ai_select(
+                                    char, slot_idx, list(self.current_turn_selections)
+                                )
                             elif selector:
-                                action = selector(
+                                raw_action = selector(
                                     self, char, slot_idx, list(self.current_turn_selections)
                                 )
                             else:
-                                action = self._default_ai_select(
+                                raw_action = self._default_ai_select(
                                     char, slot_idx, list(self.current_turn_selections)
                                 )
                         except UndoSelectionRequest as undo_req:
@@ -1066,14 +1129,22 @@ class CombatEngine:
                             )
                             continue
 
+                        if raw_action is None:
+                            action = Action.skip(char)
+                        else:
+                            action = raw_action
+
                         action.extra["_order_idx"] = order_idx
                         action.extra["_slot_idx"] = slot_idx
 
                         if action.skill is not None:
-                            if action.consume_from_hand and action.skill in char.available_skills:
-                                orig_idx = char.available_skills.index(action.skill)
+                            if getattr(char, "infinite_skills", False):
+                                action.consume_from_hand = False
+                            slot_pool = char.get_slot_skills(slot_idx)
+                            if action.consume_from_hand and action.skill in slot_pool:
+                                orig_idx = slot_pool.index(action.skill)
                                 action.extra["_hand_orig_idx"] = orig_idx
-                                char.available_skills.remove(action.skill)
+                                slot_pool.remove(action.skill)
                             try:
                                 action.skill.on_select(self, action)
                             except UndoSelectionRequest as undo_req:
@@ -1081,14 +1152,15 @@ class CombatEngine:
                                 if (
                                     action.skill is not None
                                     and action.consume_from_hand
+                                    and not getattr(char, "infinite_skills", False)
                                     and not action.extra.get("_skip_undo_restore")
-                                    and action.skill not in char.available_skills
+                                    and action.skill not in slot_pool
                                 ):
                                     orig_idx = action.extra.pop("_hand_orig_idx", None)
-                                    if isinstance(orig_idx, int) and 0 <= orig_idx <= len(char.available_skills):
-                                        char.available_skills.insert(orig_idx, action.skill)
+                                    if isinstance(orig_idx, int) and 0 <= orig_idx <= len(slot_pool):
+                                        slot_pool.insert(orig_idx, action.skill)
                                     else:
-                                        char.available_skills.append(action.skill)
+                                        slot_pool.append(action.skill)
                                 order_idx = self._rollback_selections_to(
                                     undo_req.target_action, order_idx
                                 )
@@ -1145,6 +1217,12 @@ class CombatEngine:
                             self.log(
                                 f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 选择 "
                                 f"[{action.skill.name}({action.skill.format_formula()})] -> {tgt_names}{mode_tag}"
+                            )
+                        elif action.extra.get("skipped") or getattr(char, "is_uncontrollable", False):
+                            skip_reason = action.extra.get("skip_reason")
+                            reason_str = f"（{skip_reason}）" if skip_reason else ""
+                            self.log(
+                                f"[选技] {char.name}{slot_tag}(速度:{self.get_speed(char)}) 本回合不使用任何技能{reason_str}"
                             )
                         else:
                             self.log(
@@ -1613,6 +1691,7 @@ class CombatEngine:
             if self._turn_force_ended or not tgt.alive:
                 continue
 
+            # 多行动槽目标：只取首个仍可对抗的行动槽（若第1槽无技能/已消耗/已取消，则顺延第2槽顶上）
             candidate_actions: List[Action] = []
             for a in self.current_turn_selections:
                 if a.actor is not tgt or a is aoe_act or a.skill is None:
@@ -2079,9 +2158,3 @@ class CombatEngine:
 
         act.extra["action_resolved"] = True
         act.skill.on_attack_end(self, act)
-        self.events.emit(
-            EventType.ATTACK_END,
-            self,
-            action=act,
-            source_type=final_source,
-        )
