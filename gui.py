@@ -29,6 +29,7 @@ from battle_runtime import (
 )
 from engine import Action, Character, Skill, StatusEffect, load_characters_from_dir
 from engine.sprites import SpriteManager
+from skill_card_renderer import SkillCardRenderer
 from stage_director import StageDirector
 
 try:
@@ -84,6 +85,25 @@ def _hex_to_rgb(hex_col: str, fallback: Tuple[int, int, int] = (232, 186, 90)) -
     return fallback
 
 
+def _estimate_text_px(text: str, cn_w: int = 12, en_w: int = 7) -> int:
+    return sum(cn_w if ord(ch) > 127 else en_w for ch in text)
+
+
+def _truncate_text_px(text: str, max_px: int, cn_w: int = 12, en_w: int = 7) -> str:
+    if _estimate_text_px(text, cn_w, en_w) <= max_px:
+        return text
+    cur = ""
+    acc = 0
+    limit = max(24, max_px - cn_w)
+    for ch in text:
+        cw = cn_w if ord(ch) > 127 else en_w
+        if acc + cw > limit:
+            return cur + "…"
+        cur += ch
+        acc += cw
+    return cur
+
+
 class GameWindow:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -101,11 +121,20 @@ class GameWindow:
         except Exception:
             pass
 
+        self._pil_font_cache: Dict[Tuple[int, bool], Any] = {}
         self.sprite_mgr = SpriteManager(self.root_dir, self.char_dir, self.portrait_dir)
         try:
             self._sprite_has_fast = "fast" in inspect.signature(self.sprite_mgr.get_pose_photo).parameters
         except Exception:
             self._sprite_has_fast = False
+
+        self.card_renderer = SkillCardRenderer(
+            root_dir=self.root_dir,
+            char_dir=self.char_dir,
+            portrait_dir=self.portrait_dir,
+            sprite_mgr=self.sprite_mgr,
+            get_pil_font=self._get_pil_font,
+        )
 
         self.battle_size_mode_var = tk.StringVar(value="1v1")
         self.mode_var = tk.StringVar(value="2")
@@ -157,6 +186,13 @@ class GameWindow:
         self._current_chosen_skill: Optional[Skill] = None
         self._current_target_candidates: List[Character] = []
 
+        # 手牌式技能选择交互状态
+        self._skill_hand_hovered_idx: Optional[int] = None
+        self._skill_hand_anim: Dict[int, float] = {}
+        self._skill_hand_scroll: int = 0
+        self._skill_card_hitboxes: List[Tuple[int, Skill, Tuple[float, float, float, float], Tuple[float, float, float, float]]] = []
+        self._skill_hand_ui_rects: Dict[str, Any] = {}
+
         self._clash_hud_states: Dict[int, Dict[str, Any]] = {}
         self._clash_icon_cache: Dict[Tuple[Any, ...], Any] = {}
         self._clash_banner_cache: Dict[Tuple[Any, ...], Any] = {}
@@ -186,7 +222,6 @@ class GameWindow:
         self._inspect_detail_cache: Dict[Tuple[Any, ...], Tuple[Any, Dict[str, Any]]] = {}
         self._inspect_bg_cache: Dict[Tuple[Any, ...], Any] = {}
         self._inspect_scrollbar_drag: Optional[Dict[str, float]] = None
-        self._pil_font_cache: Dict[Tuple[int, bool], Any] = {}
 
         self._stage_bg_rgb_cache: Optional[Tuple[Path, float, int, int, Any, Any]] = None
         self._stage_bg_zoom_cache: Dict[Tuple[int, int, int, int, float], Any] = {}
@@ -949,6 +984,7 @@ class GameWindow:
 
     def _refresh_library(self) -> None:
         self._tk_image_cache.clear()
+        self.card_renderer.clear()
         entries: List[Tuple[Path, bool]] = [(p, False) for p, _ in load_characters_from_dir(self.char_dir)]
         seen = {safe_resolve(p) for p, _ in entries}
         kept = []
@@ -1318,6 +1354,7 @@ class GameWindow:
         self._selection_phase_active = self._can_undo_now = False
         self._pending_action_ctx = self._current_chosen_skill = None
         self._confirm_selections, self._current_target_candidates = [], []
+        self._reset_skill_hand_state()
 
         self._clash_hud_states.clear()
         self._clash_icon_cache.clear()
@@ -1345,6 +1382,7 @@ class GameWindow:
         self._stage_bg_rgb_cache = None
         self._stage_bg_zoom_cache.clear()
         self.sprite_mgr.clear()
+        self.card_renderer.clear()
 
         self.build_battle_page()
         engine = self.rt.start_battle(
@@ -1376,6 +1414,13 @@ class GameWindow:
             self.root.after(16, self._tick_arena)
         self.root.focus_set()
 
+    def _reset_skill_hand_state(self) -> None:
+        self._skill_hand_hovered_idx = None
+        self._skill_hand_anim.clear()
+        self._skill_hand_scroll = 0
+        self._skill_card_hitboxes = []
+        self._skill_hand_ui_rects = {}
+
     def _on_arena_resize(self) -> None:
         cw, ch = self._get_arena_size()
         self.director.on_resize(cw, ch, inspect_active=(self._inspect_state is not None))
@@ -1391,6 +1436,20 @@ class GameWindow:
         cw, ch = self._get_arena_size()
         if not self.rt.paused:
             self._step_hud_coins(dt)
+        if (
+            self._inspect_state is None
+            and self._pending_action_ctx is not None
+            and self._dock_substep == "skills"
+        ):
+            usable = self._pending_action_ctx.get("usable", ())
+            step_k = min(1.0, dt * 13.0)
+            for idx in range(len(usable)):
+                cur_t = float(self._skill_hand_anim.get(idx, 0.0))
+                tgt_t = 1.0 if idx == self._skill_hand_hovered_idx else 0.0
+                if abs(tgt_t - cur_t) > 0.008:
+                    self._skill_hand_anim[idx] = cur_t + (tgt_t - cur_t) * step_k
+                else:
+                    self._skill_hand_anim[idx] = tgt_t
         self.director.tick(
             dt=dt, cw=cw, ch=ch, now=frame_start, paused=self.rt.paused,
             selection_phase_active=self._selection_phase_active, inspect_state=self._inspect_state,
@@ -2057,6 +2116,228 @@ class GameWindow:
             self._arena_slot_hitboxes.append((c, s_idx, x0, y0, x1, y1))
         return top_edge, hover_interactive
 
+    # ---- 手牌式技能选择页（Library of Ruina 风格） ----
+    def _draw_skill_hand_overlay(self, cv: tk.Canvas, cw: int, ch: int) -> bool:
+        ctx = self._pending_action_ctx
+        if ctx is None:
+            return False
+        char: Character = ctx["char"]
+        usable: List[Skill] = list(ctx.get("usable") or ())
+        if not usable:
+            return False
+
+        prev_actions: List[Action] = list(ctx.get("prev_actions") or ())
+        slot_idx = int(ctx.get("slot_idx", 0))
+        tot_slots = max(1, getattr(char, "action_slots", 1))
+        eng = self.rt.engine
+        spd = eng.get_speed(char) if (eng and hasattr(eng, "get_speed")) else "?"
+        pct = eng.format_hp_percent(char) if (eng and hasattr(eng, "format_hp_percent")) else ""
+        t_col = _char_team_color(char)
+
+        card_h = max(210, min(300, int(ch * 0.31)))
+        card_w = int(round(card_h * 0.80))
+        max_scale = 1.30
+        lift_px = max(10, int(round(card_h * 0.08)))
+
+        avail_w = max(460.0, cw * 0.86)
+        min_step = max(92.0, card_w * 0.62)
+        max_visible = max(1, min(len(usable), int((avail_w - card_w) // min_step) + 1))
+
+        max_scroll = max(0, len(usable) - max_visible)
+        self._skill_hand_scroll = max(0, min(max_scroll, self._skill_hand_scroll))
+        start_i = self._skill_hand_scroll
+        end_i = min(len(usable), start_i + max_visible)
+        vis_indices = list(range(start_i, end_i))
+        n_vis = len(vis_indices)
+
+        step_x = min(card_w * 0.88, (avail_w - card_w) / max(1, n_vis - 1)) if n_vis > 1 else 0.0
+        total_span = (n_vis - 1) * step_x + card_w
+        first_cx = cw * 0.5 - total_span * 0.5 + card_w * 0.5
+        base_bottom_y = ch - 14.0
+
+        # 底部柔和暗色托底条，衬托手牌（无右侧文字描述框）
+        band_top = base_bottom_y - card_h * 0.52
+        if sys.platform != "darwin":
+            cv.create_rectangle(0, band_top, cw, ch, fill="#080A10", stipple="gray50", outline="")
+
+        mp = self._arena_mouse_pos
+        hover_any = False
+
+        # 顶部精简交互条（放在 y=52，绝不遮挡底部放大的卡牌）
+        h_idx = self._skill_hand_hovered_idx
+        h_sk = usable[h_idx] if (h_idx is not None and 0 <= h_idx < len(usable)) else None
+        slot_txt = f" 槽位 {slot_idx + 1}/{tot_slots}" if tot_slots > 1 else ""
+        if h_sk is not None:
+            info_txt = f"[{_char_team_tag(char)}] {char.name}(速:{spd}|{pct}){slot_txt}  |  当前指向：【{h_sk.name}】 {h_sk.format_formula()} · {format_skill_target_type(h_sk)}"
+        else:
+            info_txt = f"[{_char_team_tag(char)}] {char.name}(速:{spd}|{pct}){slot_txt}  |  点击下方卡牌出招（悬停放大 · 右键收起）"
+
+        has_manual_prev = any(a.extra.get("_is_manual") and a.skill is not None for a in prev_actions) and self._can_undo_now
+        can_skip = bool(getattr(char, "allow_skip_action", False))
+        btn_specs: List[Tuple[str, str, str, str]] = []
+        if has_manual_prev:
+            btn_specs.append(("undo", "↶ 撤回上一位", BG_INPUT, ACCENT_BLUE))
+        if can_skip:
+            btn_specs.append(("skip", "跳过待机", BG_INPUT, FG_MUTED))
+        btn_specs.append(("collapse", "✕ 收起", BG_INPUT, ACCENT_GOLD))
+
+        btn_widths = [_estimate_text_px(lbl, cn_w=11, en_w=7) + 18 for _, lbl, _, _ in btn_specs]
+        btn_w_total = sum(btn_widths) + 6 * len(btn_specs)
+        txt_est_w = _estimate_text_px(info_txt, cn_w=12, en_w=7)
+        pill_w = min(float(cw - 40), max(540.0, float(txt_est_w + btn_w_total + 44)))
+        px0, py0 = cw * 0.5 - pill_w * 0.5, 52.0
+        px1, py1 = px0 + pill_w, py0 + 34.0
+        cv.create_rectangle(px0, py0, px1, py1, fill="#131724", outline=t_col, width=1)
+
+        bx_cur = px1 - 10
+        ui_rects: Dict[str, Any] = {"max_scroll": max_scroll}
+        for (bkey, blbl, bbg, bfg), bw in zip(reversed(btn_specs), reversed(btn_widths)):
+            bx0, bx1 = bx_cur - bw, bx_cur
+            by0, by1 = py0 + 5, py1 - 5
+            is_bhov = bool(mp is not None and bx0 <= mp[0] <= bx1 and by0 <= mp[1] <= by1)
+            hover_any = hover_any or is_bhov
+            cv.create_rectangle(bx0, by0, bx1, by1, fill=ACCENT_GOLD if is_bhov else bbg, outline=bfg, width=1)
+            cv.create_text((bx0 + bx1) * 0.5, (by0 + by1) * 0.5, text=blbl, fill="#111" if is_bhov else bfg, font=(FONT_NAME, 8, "bold"))
+            ui_rects[bkey] = (bx0, by0, bx1, by1)
+            bx_cur = bx0 - 6
+
+        max_info_px = max(120, int(bx_cur - (px0 + 14) - 8))
+        info_draw = _truncate_text_px(info_txt, max_info_px, cn_w=12, en_w=7)
+        cv.create_text(px0 + 14, (py0 + py1) * 0.5, text=info_draw, fill=ACCENT_GOLD if h_sk is not None else FG_TEXT, font=(FONT_NAME, 9, "bold"), anchor=tk.W)
+
+        # 若卡牌数量超出视野，左右显示翻页箭头
+        if max_scroll > 0:
+            arrow_y = base_bottom_y - card_h * 0.5
+            if start_i > 0:
+                ax0, ay0, ax1, ay1 = first_cx - card_w * 0.5 - 46, arrow_y - 26, first_cx - card_w * 0.5 - 12, arrow_y + 26
+                hov_l = bool(mp is not None and ax0 <= mp[0] <= ax1 and ay0 <= mp[1] <= ay1)
+                hover_any = hover_any or hov_l
+                cv.create_rectangle(ax0, ay0, ax1, ay1, fill="#2A3045" if hov_l else "#171B28", outline=ACCENT_GOLD if hov_l else BORDER_COLOR, width=2 if hov_l else 1)
+                cv.create_text((ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5, text="◀", fill=ACCENT_GOLD, font=(FONT_NAME, 12, "bold"))
+                ui_rects["scroll_prev"] = (ax0, ay0, ax1, ay1)
+            if end_i < len(usable):
+                last_cx = first_cx + (n_vis - 1) * step_x
+                ax0, ay0, ax1, ay1 = last_cx + card_w * 0.5 + 12, arrow_y - 26, last_cx + card_w * 0.5 + 46, arrow_y + 26
+                hov_r = bool(mp is not None and ax0 <= mp[0] <= ax1 and ay0 <= mp[1] <= ay1)
+                hover_any = hover_any or hov_r
+                cv.create_rectangle(ax0, ay0, ax1, ay1, fill="#2A3045" if hov_r else "#171B28", outline=ACCENT_GOLD if hov_r else BORDER_COLOR, width=2 if hov_r else 1)
+                cv.create_text((ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5, text="▶", fill=ACCENT_GOLD, font=(FONT_NAME, 12, "bold"))
+                ui_rects["scroll_next"] = (ax0, ay0, ax1, ay1)
+
+        # 生成本帧各可见卡牌参数
+        card_specs: List[Dict[str, Any]] = []
+        for pos_i, idx in enumerate(vis_indices):
+            sk = usable[idx]
+            cx = first_cx + pos_i * step_x
+            ht = float(self._skill_hand_anim.get(idx, 1.0 if idx == h_idx else 0.0))
+            ht = max(0.0, min(1.0, ht))
+            u = 1.0 - (1.0 - ht) ** 3
+            sc = 1.0 + (max_scale - 1.0) * u
+            draw_cy = base_bottom_y - lift_px * u
+            base_rect = (cx - card_w * 0.5, base_bottom_y - card_h, cx + card_w * 0.5, base_bottom_y)
+            draw_rect = (cx - card_w * sc * 0.5, draw_cy - card_h * sc, cx + card_w * sc * 0.5, draw_cy)
+            card_specs.append({
+                "idx": idx,
+                "skill": sk,
+                "cx": cx,
+                "draw_cy": draw_cy,
+                "ht": ht,
+                "sc": sc,
+                "base_rect": base_rect,
+                "draw_rect": draw_rect,
+            })
+
+        # 静置卡牌从左至右叠加，正在放大或悬停的卡牌绘制在最顶层
+        draw_order = sorted(
+            card_specs,
+            key=lambda sp: (1 if sp["idx"] == h_idx else 0, sp["ht"], sp["idx"]),
+        )
+
+        hitboxes: List[Tuple[int, Skill, Tuple[float, float, float, float], Tuple[float, float, float, float]]] = []
+        for sp in draw_order:
+            idx = sp["idx"]
+            sk = sp["skill"]
+            cx = sp["cx"]
+            draw_cy = sp["draw_cy"]
+            ht = sp["ht"]
+            sc = sp["sc"]
+
+            res = self.card_renderer.get_card_frame_photo(
+                actor=char,
+                skill=sk,
+                card_w=card_w,
+                card_h=card_h,
+                hover_t=ht,
+                max_scale=max_scale,
+            )
+            if res is not None:
+                photo, pw, ph = res
+                cv.create_image(cx, draw_cy, image=photo, anchor=tk.S)
+                setattr(cv, f"_skcard_{idx}", photo)
+                sp["draw_rect"] = (cx - pw * 0.5, draw_cy - ph, cx + pw * 0.5, draw_cy)
+            else:
+                self._draw_skill_card_fallback_no_pil(cv, char, sk, cx, draw_cy, card_w * sc, card_h * sc, ht > 0.4)
+
+            if idx == h_idx:
+                hover_any = True
+            hitboxes.append((idx, sk, sp["base_rect"], sp["draw_rect"]))
+
+        # 按视觉最顶层优先保存命中区域
+        self._skill_card_hitboxes = list(reversed(hitboxes))
+        self._skill_hand_ui_rects = ui_rects
+        return hover_any
+
+    def _draw_skill_card_fallback_no_pil(
+        self, cv: tk.Canvas, char: Character, sk: Skill, cx: float, bottom_y: float, w: float, h: float, is_hov: bool
+    ) -> None:
+        kind, tl_label = self.card_renderer.classify_skill_card(char, sk)
+        col_map = {
+            "skill1": ("#182A20", ACCENT_GREEN, "#9DF4B5"),
+            "skill2": ("#182438", ACCENT_BLUE, "#A3D4FF"),
+            "skill3": ("#271B38", ACCENT_PURPLE, "#D9B8FF"),
+            "special": ("#381624", "#FF5E7E", "#FFD6E4"),
+            "derived": ("#342A14", ACCENT_GOLD, "#FFF0A8"),
+        }
+        bg_c, bd_c, rib_c = col_map.get(kind, col_map["skill1"])
+        x0, y0, x1, y1 = cx - w * 0.5, bottom_y - h, cx + w * 0.5, bottom_y
+        cv.create_rectangle(x0, y0, x1, y1, fill=bg_c, outline=ACCENT_GOLD if is_hov else bd_c, width=3 if is_hov else 2)
+        cv.create_text(x0 + w * 0.16, y0 + h * 0.12, text=tl_label, fill="#FFF8EA", font=(FONT_NAME, max(12, int(h * 0.09)), "bold"))
+        is_aoe = bool(getattr(sk, "is_aoe", False) or getattr(sk, "clash_aoe", False))
+        cv.create_oval(x1 - w * 0.25, y0 + h * 0.05, x1 - w * 0.07, y0 + h * 0.05 + w * 0.18, fill="#101018", outline=bd_c, width=2)
+        cv.create_text(x1 - w * 0.16, y0 + h * 0.05 + w * 0.09, text="✦" if is_aoe else "⚔", fill="#FFE8F0", font=(FONT_NAME, max(10, int(w * 0.08)), "bold"))
+        cv.create_rectangle(x0 + w * 0.08, y0 + h * 0.23, x1 - w * 0.08, y0 + h * 0.31, fill=rib_c, outline="")
+        cv.create_text(cx, y0 + h * 0.27, text=sk.name[:10], fill="#141218", font=(FONT_NAME, max(9, int(w * 0.07)), "bold"))
+        cv.create_rectangle(x0 + w * 0.10, y0 + h * 0.33, x1 - w * 0.10, y0 + h * 0.72, fill="#3D4048", outline="#111")
+        coins = list(getattr(sk, "coins", ()) or ())
+        if coins:
+            r = max(4.0, min(w * 0.05, (w * 0.76) / max(1.0, len(coins) * 2.5)))
+            step = r * 2.4
+            sx = cx - ((len(coins) - 1) * step) * 0.5
+            cy = y0 + h * 0.85
+            for ci, c_obj in enumerate(coins[:8]):
+                unb = bool(getattr(sk, "unbreakable", False) or getattr(c_obj, "unbreakable", False))
+                cv.create_oval(sx + ci * step - r, cy - r, sx + ci * step + r, cy + r,
+                               fill="#D42E3E" if unb else "#E0AA38", outline="#FFB0B8" if unb else "#FFF0A8")
+
+    def _hit_test_skill_card(self, x: float, y: float) -> Optional[int]:
+        if not self._skill_card_hitboxes:
+            return None
+        h_idx = self._skill_hand_hovered_idx
+        for idx, _sk, base_rect, draw_rect in self._skill_card_hitboxes:
+            if idx == h_idx:
+                hx0, hy0, hx1, hy1 = draw_rect
+                bx0, by0, bx1, by1 = base_rect
+                if min(hx0, bx0) <= x <= max(hx1, bx1) and min(hy0, by0) <= y <= max(hy1, by1):
+                    return idx
+            else:
+                bx0, by0, bx1, by1 = base_rect
+                if bx0 <= x <= bx1 and by0 <= y <= by1:
+                    return idx
+        return None
+
+    def _update_skill_hand_hover(self, x: float, y: float) -> None:
+        self._skill_hand_hovered_idx = self._hit_test_skill_card(x, y)
+
     # ---- 曲线攻击指示线条 ----
     @staticmethod
     def _sample_curved_arrow(
@@ -2256,6 +2537,7 @@ class GameWindow:
         cw, ch = self._get_arena_size()
         cv.delete("all")
         self._arena_hitboxes, self._arena_slot_hitboxes, self._arena_combat_status_hitboxes = [], [], []
+        self._skill_card_hitboxes, self._skill_hand_ui_rects = [], {}
 
         ox = (math.sin(time.monotonic() * 68.0) * self.director.shake_amp) if (self.director.shake_amp > 0.4 and not self.rt.paused) else 0.0
         oy = (math.cos(time.monotonic() * 52.0) * self.director.shake_amp * 0.45) if (self.director.shake_amp > 0.4 and not self.rt.paused) else 0.0
@@ -2419,6 +2701,14 @@ class GameWindow:
             want_cursor = "hand2" if self._draw_inspect_overlay(cv, cw, ch, inspected_anchor) else ""
         else:
             self._inspect_ui_rects, self._inspect_status_hitboxes = {}, []
+            if (
+                self._pending_action_ctx is not None
+                and self._dock_substep == "skills"
+                and self.director.turn_blackout_state is None
+                and not self.director.turn_blackout_hold
+            ):
+                if self._draw_skill_hand_overlay(cv, cw, ch):
+                    any_slot_hover = True
             want_cursor = "hand2" if any_slot_hover else ""
 
         if want_cursor != self._last_arena_cursor:
@@ -2513,8 +2803,7 @@ class GameWindow:
             if step == "await_char_click":
                 self._show_dock_overlay(relwidth=0.68, height=62)
             elif step == "skills":
-                rows = max(1, math.ceil(len(self._pending_action_ctx.get("usable", [])) / 3))
-                self._show_dock_overlay(relwidth=0.74, height=min(235, 76 + rows * 68))
+                self._hide_dock_overlay()
             elif step == "targets":
                 self._show_dock_overlay(relwidth=0.76, height=94)
             else:
@@ -3110,9 +3399,12 @@ class GameWindow:
         self._arena_mouse_pos = (float(event.x), float(event.y))
         if self._inspect_state is not None:
             self._update_inspect_hover(float(event.x), float(event.y))
+        elif self._pending_action_ctx is not None and self._dock_substep == "skills":
+            self._update_skill_hand_hover(float(event.x), float(event.y))
 
     def _on_arena_mouse_leave(self, _event: tk.Event) -> None:
         self._arena_mouse_pos = None
+        self._skill_hand_hovered_idx = None
         if self._inspect_state is not None:
             self._inspect_state["hovered_skill_idx"] = None
             self._inspect_state["hovered_status_name"] = None
@@ -3156,6 +3448,30 @@ class GameWindow:
         ctx = self._pending_action_ctx
         if ctx is None:
             return
+        if self._dock_substep == "skills":
+            x, y = float(event.x), float(event.y)
+            if self._pt_in_rect(x, y, self._skill_hand_ui_rects.get("scroll_prev")):
+                self._skill_hand_scroll = max(0, self._skill_hand_scroll - 1)
+                return
+            if self._pt_in_rect(x, y, self._skill_hand_ui_rects.get("scroll_next")):
+                self._skill_hand_scroll += 1
+                return
+            if self._pt_in_rect(x, y, self._skill_hand_ui_rects.get("collapse")):
+                self._on_dock_right_click()
+                return
+            if self._pt_in_rect(x, y, self._skill_hand_ui_rects.get("undo")):
+                self._request_undo_last_manual()
+                return
+            if self._pt_in_rect(x, y, self._skill_hand_ui_rects.get("skip")):
+                self._commit_action(Action.skip(ctx["char"]))
+                return
+            hit_idx = self._hit_test_skill_card(x, y)
+            if hit_idx is not None:
+                usable = ctx.get("usable", ())
+                if 0 <= hit_idx < len(usable):
+                    self._on_skill_clicked(usable[hit_idx])
+                return
+
         slot_hit = self._hit_test_slot(event.x, event.y)
         if self._dock_substep == "await_char_click":
             if slot_hit is not None and slot_hit[0] is ctx["char"] and slot_hit[1] == ctx["slot_idx"]:
@@ -3187,6 +3503,12 @@ class GameWindow:
 
     def _on_arena_mouse_wheel(self, event: tk.Event) -> None:
         if self._inspect_state is None:
+            if self._pending_action_ctx is not None and self._dock_substep == "skills":
+                max_sc = int(self._skill_hand_ui_rects.get("max_scroll", 0))
+                if max_sc > 0:
+                    delta = getattr(event, "delta", 0)
+                    step = (-1 if delta > 0 else 1) if delta else (-1 if getattr(event, "num", None) == 4 else 1)
+                    self._skill_hand_scroll = max(0, min(max_sc, self._skill_hand_scroll + step))
             return
         delta = getattr(event, "delta", 0)
         step = (-36.0 * (delta / 120.0) if abs(delta) >= 120 else (-36.0 if delta > 0 else 36.0)) if delta else (
@@ -3218,6 +3540,11 @@ class GameWindow:
                 return "break"
             self._close_character_inspect()
             return "break"
+
+        if self._pending_action_ctx is not None and self._dock_substep == "skills":
+            if self._hit_test_skill_card(float(event.x), float(event.y)) is not None:
+                self._on_dock_right_click()
+                return "break"
 
         slot_hit = self._hit_test_slot(event.x, event.y)
         if slot_hit is not None:
@@ -3279,6 +3606,7 @@ class GameWindow:
                 elif kind == "combat_phase":
                     self._selection_phase_active = self._can_undo_now = False
                     self.director.turn_blackout_hold, self.director.turn_blackout_state = False, None
+                    self._reset_skill_hand_state()
                     self._hide_dock_overlay()
                     need_refresh = True
                 elif kind == "arena_anim":
@@ -3545,6 +3873,8 @@ class GameWindow:
             ch: Character = self._pending_action_ctx["char"]
             if (new_mode == "3") or (new_mode == "2" and (getattr(ch, "is_neutral", False) or ch.team != "P1")):
                 self._pending_action_ctx, self._can_undo_now = None, False
+                self._dock_substep = ""
+                self._reset_skill_hand_state()
                 self._render_selected_chips([])
                 self._clear_dock()
                 self._hide_dock_overlay()
@@ -3744,6 +4074,8 @@ class GameWindow:
         if not self._can_undo_now or (self._pending_action_ctx is None and not self.rt.waiting_clash_start):
             return
         self._can_undo_now, self._pending_action_ctx = False, None
+        self._dock_substep = ""
+        self._reset_skill_hand_state()
         self._arena_choice_slots.clear()
         self._render_selected_chips([])
         self._clear_dock()
@@ -3780,6 +4112,7 @@ class GameWindow:
             self.director.reset_camera_idle()
         self.rt.waiting_clash_start, self._selection_phase_active, self._can_undo_now = False, True, True
         self._pending_action_ctx, self._current_chosen_skill, self._current_target_candidates = data, None, []
+        self._reset_skill_hand_state()
         char, slot_idx, prev_actions = data["char"], data["slot_idx"], data.get("prev_actions", [])
         eng = self.rt.engine
         spd = eng.get_speed(char) if (eng and hasattr(eng, "get_speed")) else "?"
@@ -3798,6 +4131,7 @@ class GameWindow:
         self._clear_dock()
         self._arena_choice_slots.clear()
         self._dock_substep, self._dock_back_fn, self._current_chosen_skill, self._current_target_candidates = "await_char_click", None, None, []
+        self._reset_skill_hand_state()
         s_txt = f"第 {slot_idx + 1}/{tot_slots} 个" if tot_slots > 1 else ""
         self.action_info_lbl.config(text=f"👆 请点击【{char.name}】头顶亮起的{s_txt}凹槽选技（移至已选凹槽可右键取消重选）", fg=ACCENT_GOLD)
         if self._inspect_state is None:
@@ -3805,32 +4139,24 @@ class GameWindow:
 
     def _show_skill_cards(self) -> None:
         self._clear_dock()
+        self._hide_dock_overlay()
         self._arena_choice_slots.clear()
         self._dock_substep, self._dock_back_fn, self._current_chosen_skill, self._current_target_candidates = "skills", None, None, []
+        self._reset_skill_hand_state()
         ctx = self._pending_action_ctx
         if not ctx:
             return
-        self.action_info_lbl.config(text=f"已选中【{ctx['char'].name}】，点击技能卡片出招（右键收起或点已选凹槽撤回）：", fg=FG_TEXT)
-        usable = ctx["usable"]
-        for c in range(3):
-            self.dock_inner.columnconfigure(c, weight=1)
-        for idx, sk in enumerate(usable):
-            r, c = divmod(idx, 3)
-            flags = (["拼点群攻"] if sk.clash_aoe else (["群攻"] if sk.is_aoe else [])) + ([] if sk.clashable else ["不可拼点"]) + (["不可摧毁"] if sk.has_unbreakable() else [])
-            btn = tk.Button(
-                self.dock_inner, text=f"{idx}: {sk.name}  [阶:{sk.tier}]\n公式: {sk.format_formula()}{f' [{chr(183).join(flags)}]' if flags else ''}",
-                command=lambda s=sk: self._on_skill_clicked(s), bg=BG_CARD_ALT, fg=FG_TEXT, activebackground=ACCENT_GOLD,
-                activeforeground="#111", relief=tk.FLAT, padx=12, pady=8, font=(FONT_NAME, 10, "bold"), justify=tk.LEFT, anchor="w", cursor="hand2", takefocus=0,
-            )
-            btn.grid(row=r, column=c, sticky="nsew", padx=5, pady=4)
-            self._bind_right_click(btn, self._on_dock_right_click)
-        if self._inspect_state is None:
-            self._show_dock_overlay(relwidth=0.74, height=min(235, 76 + max(1, math.ceil(len(usable) / 3)) * 68))
+        char: Character = ctx["char"]
+        self.phase_lbl.config(text=f"[{char.name} · 选择技能卡牌]", fg=_char_team_color(char))
+        if self._arena_mouse_pos is not None:
+            self._draw_arena()
+            self._update_skill_hand_hover(*self._arena_mouse_pos)
 
     def _on_skill_clicked(self, skill: Skill) -> None:
         ctx, eng = self._pending_action_ctx, self.rt.engine
         if not ctx or not eng:
             return
+        self._reset_skill_hand_state()
         char: Character = ctx["char"]
         cands = eng.get_selectable_targets(char, skill, for_ai=False)
         if skill.clash_aoe or (not skill.is_aoe and skill.target_type != "self"):
@@ -3847,6 +4173,7 @@ class GameWindow:
     def _show_target_cards(self, actor: Character, skill: Skill, candidates: List[Character]) -> None:
         self._clear_dock()
         self._arena_choice_slots.clear()
+        self._reset_skill_hand_state()
         self._dock_substep, self._dock_back_fn, self._current_chosen_skill, self._current_target_candidates = "targets", self._show_skill_cards, skill, list(candidates)
         row = tk.Frame(self.dock_inner, bg="#141824")
         row.pack(fill=tk.X, pady=2)
@@ -3967,6 +4294,8 @@ class GameWindow:
 
     def _commit_action(self, action: Action) -> None:
         self._pending_action_ctx, self._current_chosen_skill, self._current_target_candidates, self._can_undo_now = None, None, [], False
+        self._dock_substep = ""
+        self._reset_skill_hand_state()
         self._arena_choice_slots.clear()
         self._render_selected_chips([])
         self._clear_dock()
@@ -3978,6 +4307,8 @@ class GameWindow:
     def _render_confirm_selections(self, data: Dict[str, Any]) -> None:
         sels: List[Action] = data.get("selections", [])
         self._confirm_selections, self._pending_action_ctx = sels, None
+        self._dock_substep = ""
+        self._reset_skill_hand_state()
         self._arena_choice_slots.clear()
         self.rt.waiting_clash_start, self._selection_phase_active, self._can_undo_now = True, True, True
         self.phase_lbl.config(text="[选技完成 · Space开拼]", fg=ACCENT_GOLD)
@@ -4001,6 +4332,8 @@ class GameWindow:
             return
         self._selection_phase_active = self._can_undo_now = False
         self._confirm_selections = []
+        self._dock_substep = ""
+        self._reset_skill_hand_state()
         self._arena_choice_slots.clear()
         self._render_selected_chips([])
         self._clear_dock()
@@ -4051,6 +4384,8 @@ class GameWindow:
         self.rt.turn_clash_time = 0.0
         self.rt.waiting_coin = self.rt.waiting_clash_coin = self.rt.waiting_clash_start = self.rt.auto_open_skills_on_next_request = False
         self._selection_phase_active = self._can_undo_now = False
+        self._dock_substep = ""
+        self._reset_skill_hand_state()
         self._clash_hud_states.clear()
         self._arena_mouse_pos = None
         self.director.on_game_end(inspect_active=(self._inspect_state is not None))
@@ -4081,6 +4416,8 @@ class GameWindow:
 
     def _cleanup_ui_state(self) -> None:
         self._selection_phase_active = self._can_undo_now = False
+        self._dock_substep = ""
+        self._reset_skill_hand_state()
         self._arena_mouse_pos = self._turn_banner_composed_rgba = self._inspect_state = self._inspect_saved_cam = None
         self._clash_hud_states.clear()
         self.director.reset_all()
