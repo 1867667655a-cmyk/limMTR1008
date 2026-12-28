@@ -58,11 +58,14 @@ def load_character_from_file(
 ) -> Character:
     """
     从外部 .py 文件动态加载角色卡。
-    外部 .py 文件只需提供以下两种规范之一即可：
-      1) 定义工厂函数 `create_character(team: str, **kwargs) -> Character`
-      2) 定义一个 `Character` 子类（接受 team 参数）
-    角色卡可通过 Character(..., action_slots=2, scale_skills_by_action_slots=False, is_neutral=True)
-    或顶层常量 ACTION_SLOTS / SCALE_SKILLS_BY_ACTION_SLOTS / IS_NEUTRAL 进行配置。
+    支持参数/模块常量：
+      - ACTION_SLOTS / action_slots
+      - SCALE_SKILLS_BY_ACTION_SLOTS / scale_skills_by_action_slots
+      - IS_NEUTRAL / is_neutral
+      - IS_SPECIAL_UNIT / is_special_unit
+      - IS_UNCONTROLLABLE / is_uncontrollable
+      - INFINITE_SKILLS / infinite_skills
+      - ALLOW_SKIP_ACTION / allow_skip_action
     """
     path = resolve_character_path(file_path, search_dir=search_dir)
 
@@ -77,11 +80,25 @@ def load_character_from_file(
     override_slots = kwargs.get("action_slots", None)
     override_scale = kwargs.get("scale_skills_by_action_slots", None)
     override_neutral = kwargs.get("is_neutral", None)
+    override_special = kwargs.get("is_special_unit", None)
+    override_uncontrollable = kwargs.get("is_uncontrollable", None)
+    override_infinite = kwargs.get("infinite_skills", None)
+    override_allow_skip = kwargs.get("allow_skip_action", None)
+
+    optional_keys = (
+        "action_slots",
+        "scale_skills_by_action_slots",
+        "is_neutral",
+        "is_special_unit",
+        "is_uncontrollable",
+        "infinite_skills",
+        "allow_skip_action",
+    )
 
     char: Optional[Character] = None
     if hasattr(module, "create_character") and callable(module.create_character):
         call_kwargs = dict(kwargs)
-        for opt_key in ("action_slots", "scale_skills_by_action_slots", "is_neutral"):
+        for opt_key in optional_keys:
             if opt_key in call_kwargs and not _accepts_kwarg(module.create_character, opt_key):
                 call_kwargs.pop(opt_key)
         char = module.create_character(team=team, **call_kwargs)
@@ -91,7 +108,7 @@ def load_character_from_file(
         for attr in vars(module).values():
             if isinstance(attr, type) and issubclass(attr, Character) and attr is not Character:
                 call_kwargs = dict(kwargs)
-                for opt_key in ("action_slots", "scale_skills_by_action_slots", "is_neutral"):
+                for opt_key in optional_keys:
                     if opt_key in call_kwargs and not _accepts_kwarg(attr.__init__, opt_key):
                         call_kwargs.pop(opt_key)
                 char = attr(team=team, **call_kwargs)
@@ -106,6 +123,7 @@ def load_character_from_file(
         char.action_slots = max(1, floor_val(getattr(module, "ACTION_SLOTS")))
     else:
         char.action_slots = max(1, floor_val(getattr(char, "action_slots", 1)))
+    char.ensure_slot_skills()
 
     if override_scale is not None:
         char.scale_skills_by_action_slots = bool(override_scale)
@@ -129,6 +147,34 @@ def load_character_from_file(
 
     if char.is_neutral:
         char.team = "中立"
+
+    if override_special is not None:
+        char.is_special_unit = bool(override_special)
+    elif hasattr(module, "IS_SPECIAL_UNIT") and not getattr(char, "is_special_unit", False):
+        char.is_special_unit = bool(getattr(module, "IS_SPECIAL_UNIT"))
+    else:
+        char.is_special_unit = bool(getattr(char, "is_special_unit", False))
+
+    if override_uncontrollable is not None:
+        char.is_uncontrollable = bool(override_uncontrollable)
+    elif hasattr(module, "IS_UNCONTROLLABLE") and not getattr(char, "is_uncontrollable", False):
+        char.is_uncontrollable = bool(getattr(module, "IS_UNCONTROLLABLE"))
+    else:
+        char.is_uncontrollable = bool(getattr(char, "is_uncontrollable", False))
+
+    if override_infinite is not None:
+        char.infinite_skills = bool(override_infinite)
+    elif hasattr(module, "INFINITE_SKILLS"):
+        char.infinite_skills = bool(getattr(module, "INFINITE_SKILLS"))
+    elif not getattr(char, "_infinite_skills_explicit", False):
+        char.infinite_skills = bool(getattr(char, "infinite_skills", False) or char.is_uncontrollable)
+
+    if override_allow_skip is not None:
+        char.allow_skip_action = bool(override_allow_skip)
+    elif hasattr(module, "ALLOW_SKIP_ACTION"):
+        char.allow_skip_action = bool(getattr(module, "ALLOW_SKIP_ACTION"))
+    elif not getattr(char, "_allow_skip_explicit", False):
+        char.allow_skip_action = bool(getattr(char, "allow_skip_action", False) or char.is_uncontrollable)
 
     return char
 
