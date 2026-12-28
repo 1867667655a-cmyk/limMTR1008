@@ -249,7 +249,20 @@ class Action:
     cancelled: bool = False
     extra: Dict[str, Any] = field(default_factory=dict)
 
-
+    @classmethod
+    def skip(cls, actor: "Character", reason: str = "") -> "Action":
+        """构造一个本槽位不使用任何技能（跳过/待机）的行动"""
+        extra: Dict[str, Any] = {"skipped": True}
+        if reason:
+            extra["skip_reason"] = reason
+        return cls(
+            actor=actor,
+            skill=None,
+            targets=[],
+            consume_from_hand=False,
+            clashable=False,
+            extra=extra,
+        )
 class Passive:
     """角色被动/特性基类"""
 
@@ -384,6 +397,11 @@ class Character:
         custom_state: Optional[Dict[str, Any]] = None,
         bgm_tracks: Optional[List[Any]] = None,
         extra_skills: Optional[List[Skill]] = None,
+        is_special_unit: bool = False,
+        is_uncontrollable: bool = False,
+        infinite_skills: Optional[bool] = None,
+        allow_skip_action: Optional[bool] = None,
+        fixed_selector: Optional[Callable[..., Optional[Action]]] = None,
     ):
         self.char_id = char_id
         self.name = name
@@ -396,38 +414,148 @@ class Character:
         self.alive: bool = self.hp > 0
 
         self.skill_template: List[Tuple[Skill, int]] = skill_template or []
-        self.available_skills: List[Skill] = []
+        self.action_slots: int = max(1, floor_val(action_slots))
+        self.slot_skills: Dict[int, List[Skill]] = {
+            i: [] for i in range(self.action_slots)
+        }
         self.extra_skills: List[Skill] = list(extra_skills) if extra_skills else []
 
         self.passives: List[Passive] = list(passives) if passives else []
         self.statuses: Dict[str, StatusEffect] = {}
-        self.action_slots: int = max(1, floor_val(action_slots))
         self.scale_skills_by_action_slots: bool = bool(scale_skills_by_action_slots)
         self.custom_state: Dict[str, Any] = dict(custom_state) if custom_state else {}
         self.bgm_tracks: List[Any] = list(bgm_tracks) if bgm_tracks else []
 
-        self.ai_selector: Optional[Callable[..., Action]] = None
+        self.is_special_unit: bool = bool(is_special_unit)
+        self.is_uncontrollable: bool = bool(is_uncontrollable)
+        self._infinite_skills_explicit: bool = infinite_skills is not None
+        self.infinite_skills: bool = (
+            bool(infinite_skills)
+            if infinite_skills is not None
+            else self.is_uncontrollable
+        )
+        self._allow_skip_explicit: bool = allow_skip_action is not None
+        self.allow_skip_action: bool = (
+            bool(allow_skip_action)
+            if allow_skip_action is not None
+            else self.is_uncontrollable
+        )
+
+        self.fixed_selector: Optional[Callable[..., Optional[Action]]] = fixed_selector
+        self.ai_selector: Optional[Callable[..., Optional[Action]]] = None
+
+    @property
+    def available_skills(self) -> List[Skill]:
+        """兼容接口：单槽位时直接返回槽位 0 列表；多槽位时返回所有槽位的余牌汇总"""
+        self.ensure_slot_skills()
+        if self.action_slots <= 1:
+            return self.slot_skills[0]
+        return [
+            sk
+            for idx in range(self.action_slots)
+            for sk in self.slot_skills.get(idx, [])
+        ]
+
+    @available_skills.setter
+    def available_skills(self, skills: List[Skill]) -> None:
+        self.ensure_slot_skills()
+        self.slot_skills[0] = list(skills)
+
+    def ensure_slot_skills(self) -> None:
+        slots = max(1, floor_val(getattr(self, "action_slots", 1)))
+        for idx in range(slots):
+            if idx not in self.slot_skills:
+                self.slot_skills[idx] = []
+
+    def get_slot_skills(self, slot_idx: int = 0) -> List[Skill]:
+        self.ensure_slot_skills()
+        if slot_idx not in self.slot_skills:
+            self.slot_skills[slot_idx] = []
+        return self.slot_skills[slot_idx]
+
+    def set_slot_skills(self, slot_idx: int, skills: List[Skill]) -> None:
+        self.slot_skills[slot_idx] = list(skills)
+
+    def add_skill_to_slot(self, skill: Skill, slot_idx: int = 0) -> None:
+        self.get_slot_skills(slot_idx).append(skill)
 
     def set_standard_skills(self, skill1: Skill, skill2: Skill, skill3: Skill) -> None:
         self.skill_template = [(skill3, 1), (skill2, 2), (skill1, 3)]
 
-    def refill_skills(self) -> List[Skill]:
-        new_skills: List[Skill] = []
-        for proto, count in self.skill_template:
-            for _ in range(count):
-                new_skills.append(proto.clone())
-        self.available_skills.extend(new_skills)
-        return new_skills
+    def refill_skills(self, slot_idx: Optional[int] = None) -> List[Skill]:
+        """为指定行动槽（或全部行动槽）补充独立技能库"""
+        self.ensure_slot_skills()
+        target_slots = (
+            [slot_idx] if slot_idx is not None else list(range(self.action_slots))
+        )
+        added_all: List[Skill] = []
+        for s_idx in target_slots:
+            pool = self.get_slot_skills(s_idx)
+            new_skills: List[Skill] = []
+            for proto, count in self.skill_template:
+                for _ in range(count):
+                    new_skills.append(proto.clone())
+            pool.extend(new_skills)
+            added_all.extend(new_skills)
+        return added_all
 
-    def get_usable_skills(self, engine: "CombatEngine") -> List[Skill]:
-        return [s for s in self.available_skills if s.can_use(engine, self)]
+    def get_usable_skills(
+        self, engine: "CombatEngine", slot_idx: Optional[int] = None
+    ) -> List[Skill]:
+        idx = 0 if slot_idx is None else slot_idx
+        pool = self.get_slot_skills(idx)
+        if not pool and self.infinite_skills and self.skill_template:
+            pool = [proto for proto, _ in self.skill_template]
+        return [s for s in pool if s.can_use(engine, self)]
+
+    # ---- 不可操控 / 固定行动角色扩展接口 ----
+    def select_action(
+        self,
+        engine: "CombatEngine",
+        slot_idx: int,
+        previous_selections: List[Action],
+    ) -> Optional[Action]:
+        """
+        供 Character 子类重写的固定行动接口。
+        返回 Action 执行该行动；返回 None 或 self.pass_action() 表示本回合该槽位不使用任何技能。
+        """
+        return None
+
+    def pass_action(self, reason: str = "") -> Action:
+        """快捷构造：本回合当前槽位不使用任何技能"""
+        return Action.skip(self, reason=reason)
+
+    def create_action(
+        self,
+        skill: Optional[Skill],
+        targets: Optional[List["Character"]] = None,
+        consume_from_hand: Optional[bool] = None,
+        skip_reason: str = "",
+        **extra: Any,
+    ) -> Action:
+        """快捷构造行动：若 skill is None 则视为不使用技能；无限技能角色默认不消耗手牌"""
+        if skill is None:
+            return self.pass_action(reason=skip_reason)
+        consume = (not self.infinite_skills) if consume_from_hand is None else bool(consume_from_hand)
+        return Action(
+            actor=self,
+            skill=skill,
+            targets=list(targets) if targets is not None else [],
+            consume_from_hand=consume,
+            extra=dict(extra),
+        )
 
     def get_skill_catalog(self) -> List[Dict[str, Any]]:
         """汇总角色的模板技能、当前手牌技能及衍生/特殊技能，供界面展示"""
         entries: List[Dict[str, Any]] = []
         seen: Dict[Tuple[str, str], int] = {}
 
-        hand_snapshot = list(self.available_skills)
+        self.ensure_slot_skills()
+        hand_snapshot = [
+            sk
+            for idx in range(self.action_slots)
+            for sk in self.slot_skills.get(idx, [])
+        ]
         hand_counts: Dict[Tuple[str, str], int] = {}
         for sk in hand_snapshot:
             key = (sk.skill_id or sk.name, sk.name)
