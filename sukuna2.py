@@ -19,7 +19,7 @@ from engine import (
     floor_val,
 )
 
-SUKUNA_MAX_HP = 1000
+SUKUNA_MAX_HP = 10000
 MAX_EXCITEMENT = 10  # [待确认] 兴致上限，如需其他数值可直接修改此常量
 AIZO_AUDIO_PATH = r"C:\Users\jntmQ\Desktop\AIZO.mp3"
 AIZO_DURATION_SEC = 215.0
@@ -55,9 +55,105 @@ def _get_sukuna_passive(char: Character) -> Optional["SukunaCorePassive"]:
     return None
 
 
+def _plain_text(text: str) -> str:
+    """移除非台词日志中的引号字符，防止被界面误识别为角色台词播放"""
+    return (
+        str(text)
+        .replace("「", "")
+        .replace("」", "")
+        .replace("『", "")
+        .replace("』", "")
+        .replace("“", "")
+        .replace("”", "")
+        .replace('"', "")
+    )
+
+
+def _format_progress_bar(cur: int, total: int = 15, width: int = 10) -> str:
+    clamped = max(0, min(total, int(cur)))
+    filled = int(round((clamped / max(1, total)) * width))
+    return f"[{'■' * filled}{'□' * (width - filled)}] {cur}/{total}"
+
+
 # ==============================================================================
 # 专属衍生状态
 # ==============================================================================
+
+class CursedEnergyStatus(StatusEffect):
+    """咒力 [特殊/中立]：宿傩专属中立效果。每5层使基础威力+1，每1层使造成伤害+1%；拼点不敌时若≥7层自动消耗7层打平，累计消耗20层开启领域「伏魔御厨子」。"""
+
+    def __init__(self, stacks: int = 15):
+        desc = (
+            "咒力 [中立]：宿傩专属中立效果。每 5 层使技能基础威力 +1，每 1 层使造成伤害 +1%；"
+            "拼点不敌时若持有 ≥7 层，自动消耗 7 层将点数提升至与对手打平；累计消耗 20 层后开启领域「伏魔御厨子」。"
+        )
+        super().__init__(
+            "咒力",
+            stacks=stacks,
+            category="neutral",
+            data={"description": desc},
+        )
+        self.description = desc
+
+    def get_description(self) -> str:
+        return self.description
+
+
+class ExcitementStatus(StatusEffect):
+    """兴致 [增益/不可转移]：宿傩专属正面效果（上限10层，不可转移）。前5层每层基础威力+1，超出5层每层硬币威力+1；≥7层可用安慰奖，满层强化追击伤害×2。"""
+
+    def __init__(self, stacks: int = 1, bound_owner: Optional[Character] = None):
+        desc = (
+            f"兴致 [增益 · 不可转移]：宿傩专属正面效果，上限 {MAX_EXCITEMENT} 层且不可被转移或窃取。"
+            "前 5 层每层使基础威力 +1，超出 5 层的部分每层使硬币威力 +1；"
+            "达到 7 层后在二阶段可触发【安慰奖】，满层时强化【抱歉切成三段】追击伤害 ×2。"
+        )
+        super().__init__(
+            "兴致",
+            stacks=min(MAX_EXCITEMENT, max(0, floor_val(stacks))),
+            category="buff",
+            data={
+                "description": desc,
+                "transferable": False,
+                "can_transfer": False,
+                "non_transferable": True,
+                "stealable": False,
+                "bound_owner": bound_owner,
+            },
+        )
+        self.description = desc
+        self.bound_owner: Optional[Character] = bound_owner
+        self.transferable: bool = False
+        self.can_transfer: bool = False
+        self.non_transferable: bool = True
+        self.stealable: bool = False
+
+    def get_description(self) -> str:
+        return self.description
+
+    def on_attach(self, engine, owner: Character) -> None:
+        if self.bound_owner is not None and owner is not self.bound_owner:
+            owner.statuses.pop(self.name, None)
+            engine.log(f"  [兴致] 【兴致】不可转移，无法附着到 {owner.name}！")
+            return
+        if self.bound_owner is None:
+            self.bound_owner = owner
+            self.data["bound_owner"] = owner
+        super().on_attach(engine, owner)
+
+    def on_reapply(self, engine, add_stacks: int, extra: Dict[str, Any]) -> None:
+        if extra and extra.get("from_transfer"):
+            return
+        self.stacks = min(MAX_EXCITEMENT, max(0, floor_val(self.stacks + add_stacks)))
+
+    def on_detach(self, engine) -> None:
+        owner = self.owner
+        if owner is not None and owner.alive:
+            passive = _get_sukuna_passive(owner)
+            if passive is not None and not passive._updating_excitement and self.stacks > 0:
+                passive._last_external_removed_excitement = self.stacks
+        super().on_detach(engine)
+
 
 class BleedVulnerabilityStatus(StatusEffect):
     """三技能附加：3回合内受到的流血施加层数 ×2"""
@@ -117,7 +213,14 @@ class EnemyBurnoutStatus(StatusEffect):
         suspended_names: List[str] = []
         for st_name, st_obj in list(owner.statuses.items()):
             if st_obj is not self and st_obj.is_buff and st_obj.stacks > 0:
-                st_obj.on_detach(engine)
+                p_owner = _get_sukuna_passive(owner)
+                if p_owner is not None and isinstance(st_obj, ExcitementStatus):
+                    p_owner._updating_excitement = True
+                try:
+                    st_obj.on_detach(engine)
+                finally:
+                    if p_owner is not None and isinstance(st_obj, ExcitementStatus):
+                        p_owner._updating_excitement = False
                 owner.statuses.pop(st_name, None)
                 self.suspended_buffs.append((st_name, st_obj))
                 suspended_names.append(f"{st_name}({st_obj.stacks})")
@@ -161,7 +264,7 @@ class EnemyBurnoutStatus(StatusEffect):
         if is_buff:
             ctx.cancelled = True
             ctx.engine.log(
-                f"  [术式熔断] {self.owner.name} 处于术式熔断，正面状态【{status_name}】暂时失效！"
+                f"  [术式熔断] {self.owner.name} 处于术式熔断，正面状态【{_plain_text(status_name)}】暂时失效！"
             )
 
     def _restore_suspended_buffs(self, engine, owner: Character) -> None:
@@ -247,17 +350,17 @@ class SukunaSkill2(Skill):
             if triggered:
                 fragile_hits += 1
                 engine.log(
-                    f"    [{actor.name}:{self.name}] 第 {reroll_count} 次重投 -> 正面({val:+d}) (当前:{roll_state['total']})"
+                    f"    [{actor.name}:{_plain_text(self.name)}] 第 {reroll_count} 次重投 -> 正面({val:+d}) (当前:{roll_state['total']})"
                 )
             else:
                 engine.log(
-                    f"    [{actor.name}:{self.name}] 第 {reroll_count} 次重投 -> 反面(+0) (当前:{roll_state['total']})"
+                    f"    [{actor.name}:{_plain_text(self.name)}] 第 {reroll_count} 次重投 -> 反面(+0) (当前:{roll_state['total']})"
                 )
             last_triggered = triggered
 
         if reroll_count >= 3:
             burst_bleed = True
-            engine.log(f"  [重投上限] {actor.name} 的【{self.name}】连续重投3次，停止重投并触发流血引爆")
+            engine.log(f"  [重投上限] {actor.name} 的【{_plain_text(self.name)}】连续重投3次，停止重投并触发流血引爆")
 
         if fragile_hits:
             action.extra["s2_fragile_hits"] = fragile_hits
@@ -358,7 +461,7 @@ class FugaSkill(Skill):
             burn_gain = floor_mul(bleed, 15, 10)
             engine.set_status_stacks(target, "流血", 0)
             engine.apply_status(target, "烧伤", burn_gain, source=action.actor)
-            engine.log(f"  [「灶」转化] {target.name} 的 {bleed} 层流血转化为 {burn_gain} 层烧伤")
+            engine.log(f"  [灶转化] {target.name} 的 {bleed} 层流血转化为 {burn_gain} 层烧伤")
 
 
 class WorldCuttingSlashSkill(Skill):
@@ -416,7 +519,7 @@ class WorldCuttingSlashSkill(Skill):
                         target_passive.domain_turns_left = 0
                         target_passive._on_domain_ended(engine)
                     target_passive._kill_body_parts(engine)
-            if not target.alive and target.team != action.actor.team:
+            if not target.alive and engine.is_enemy(action.actor, target):
                 engine.log(
                     f"  [{action.actor.name}] 「真是尽兴啊{target.name}，我恐怕这辈子都不会忘记你了吧」"
                 )
@@ -467,7 +570,7 @@ class ReverseCursedTechniqueSkill(Skill):
             passive.sync_hand_skills(engine, actor)
 
         engine.log(f"  [反转术式] {actor.name} 使用完毕，请继续选择本回合要使用的技能")
-        slot_idx = action.extra.get("slot_idx", 0)
+        slot_idx = action.extra.get("_slot_idx", action.extra.get("slot_idx", 0))
         if actor.ai_selector:
             next_act = actor.ai_selector(engine, actor, slot_idx, list(engine.current_turn_selections))
         elif engine.manual_selector:
@@ -534,6 +637,7 @@ class SukunaBodyPart(Character):
             max_hp=100,
             hp=100,
             action_slots=0,
+            is_neutral=False,
         )
         self.sukuna = sukuna
 
@@ -546,14 +650,16 @@ class SukunaCorePassive(Passive):
     """整合宿傩全套被动、领域、术式熔断、魔虚罗适应与原身启动全机制"""
 
     __slots__ = (
-        "excitement",
+        "_initial_cursed_energy",
+        "_ce_initialized",
+        "_updating_excitement",
+        "_last_external_removed_excitement",
         "first_tie_or_lose_done",
         "enemy_consecutive_losses",
         "_pending_fuga_clashes",
         "head_too_high_ready_round",
         "blocked_pursuit_targets_round",
         "rct_count",
-        "cursed_energy",
         "consumed_cursed_energy",
         "domain_turns_left",
         "burnout_active",
@@ -564,6 +670,7 @@ class SukunaCorePassive(Passive):
         "chimera_heal_disabled",
         "heavy_hit_count_150",
         "adapt1_skills",
+        "adapt1_skill_names",
         "adapt2_debuffs",
         "adapt3_buffs",
         "adapted_skills_count",
@@ -589,10 +696,11 @@ class SukunaCorePassive(Passive):
     def __init__(self):
         super().__init__(
             "诅咒之王",
-            "包含兴致、咒力、黑闪、伏魔御厨子、领域对拼、术式熔断、十种影法术、抱歉切成三段、好不容易来了点兴致就和你玩玩吧与原身启动全机制",
+            "包含咒力（中立）、兴致（增益/不可转移）、黑闪、伏魔御厨子、领域对拼、术式熔断、十种影法术、抱歉切成三段、好不容易来了点兴致就和你玩玩吧与原身启动全机制",
         )
-        # 兴致相关（整场首次拼败/打平+2，之后+1）
-        self.excitement: int = 0
+        # 兴致相关（转为正面状态，整场首次拼败/打平+2，之后+1）
+        self._updating_excitement: bool = False
+        self._last_external_removed_excitement: int = 0
         self.first_tie_or_lose_done: bool = False
 
         # 好不容易来了点兴致就和你玩玩吧（敌方连续拼输10次 -> 最大点数技能 vs 灶）
@@ -606,8 +714,9 @@ class SukunaCorePassive(Passive):
         # 反转术式计数（上限1）
         self.rct_count: int = 0
 
-        # 咒力与领域（累计消耗20开启领域，开完重新计）
-        self.cursed_energy: int = 15
+        # 咒力与领域（转为中立状态，开局15层；累计消耗20开启领域，开完重新计）
+        self._initial_cursed_energy: int = 15
+        self._ce_initialized: bool = False
         self.consumed_cursed_energy: int = 0
         self.domain_turns_left: int = 0
         self.burnout_active: bool = False
@@ -623,6 +732,7 @@ class SukunaCorePassive(Passive):
         self.heavy_hit_count_150: int = 0
 
         self.adapt1_skills: Dict[str, int] = {}
+        self.adapt1_skill_names: Dict[str, str] = {}
         self.adapt2_debuffs: Dict[str, int] = {}
         self.adapt3_buffs: Dict[str, int] = {}
         self.adapted_skills_count: int = 0
@@ -649,6 +759,118 @@ class SukunaCorePassive(Passive):
         self._maintaining_bleed: bool = False
         self._temp_rct_skill: Optional[ReverseCursedTechniqueSkill] = None
         self._enemy_active_skill_vs_sukuna: Dict[int, str] = {}
+
+    @property
+    def cursed_energy(self) -> int:
+        if self.owner is None or not self._ce_initialized:
+            return self._initial_cursed_energy
+        return self.owner.get_status_stacks("咒力")
+
+    @property
+    def excitement(self) -> int:
+        if self.owner is None:
+            return 0
+        return self.owner.get_status_stacks("兴致")
+
+    def is_active(self, engine, owner: Character) -> bool:
+        return owner.alive
+
+    def get_description(self) -> str:
+        lines = [
+            f"咒力（中立）：{self.cursed_energy} 层（领域累计消耗 {self.consumed_cursed_energy}/20）",
+            f"兴致（正面 · 不可转移）：{self.excitement}/{MAX_EXCITEMENT} 层",
+            f"黑闪倍率：{self.black_flash_mult_pct / 100:.1f}x | 反转术式储备：{self.rct_count}/1",
+        ]
+        if self.domain_active():
+            lines.append(f"当前领域：伏魔御厨子（剩余 {self.domain_turns_left} 回合）")
+        elif self.burnout_active:
+            lines.append("当前状态：术式熔断中（下一轮开始恢复）")
+        else:
+            lines.append("当前领域：未展开")
+
+        if self.true_form_triggered:
+            m_str = f"双嘴 {self.mouth_part.hp}/{self.mouth_part.max_hp}" if (self.mouth_part and self.mouth_part.alive) else "双嘴(已毁)"
+            a_str = f"四手 {self.arms_part.hp}/{self.arms_part.max_hp}" if (self.arms_part and self.arms_part.alive) else "四手(已毁)"
+            wcs_str = (
+                f" | 空间斩蓄势: 全胜中({self.wcs_challenge_wins}胜, 剩{self.wcs_challenge_turns_left}回合)"
+                if self.wcs_challenge_active
+                else (f" | 双部位连胜: {self.both_parts_clash_wins}/5" if self._both_parts_alive() else "")
+            )
+            lines.append(f"原身阶段：{m_str} / {a_str}{wcs_str}")
+        elif self.win_revive_triggered:
+            lines.append("当前阶段：一阶段锁血已触发")
+
+        if self.mahoraga_permanently_disabled:
+            lines.append("魔虚罗：已被破坏（永久失效）")
+        elif self.mahoraga_enabled:
+            lines.append(
+                f"魔虚罗：已开启（技能完全适应 {self.adapted_skills_count}/3"
+                + (f"，处刑倒计时 {self.mahoraga_kill_countdown} 回合" if self.mahoraga_kill_countdown > 0 else "")
+                + "）"
+            )
+        else:
+            lines.append("魔虚罗：未开启（HP ≤ 90% 时开启）")
+        return "\n".join(lines)
+
+    def _ensure_cursed_energy_initialized(self, engine) -> None:
+        if self._ce_initialized or not self.owner or not self.owner.alive:
+            return
+        self._ce_initialized = True
+        init_ce = self._initial_cursed_energy
+        if init_ce > 0:
+            engine.apply_status(
+                self.owner,
+                CursedEnergyStatus(stacks=init_ce),
+                stacks=init_ce,
+                source=self.owner,
+            )
+
+    def _add_cursed_energy(self, engine, amount: int) -> None:
+        self._ensure_cursed_energy_initialized(engine)
+        if not self.owner or not self.owner.alive or amount <= 0:
+            return
+        engine.apply_status(
+            self.owner,
+            CursedEnergyStatus(stacks=amount),
+            stacks=amount,
+            source=self.owner,
+        )
+
+    def _consume_cursed_energy(self, engine, amount: int) -> None:
+        self._ensure_cursed_energy_initialized(engine)
+        if not self.owner or amount <= 0:
+            return
+        engine.set_status_stacks(self.owner, "咒力", max(0, self.cursed_energy - amount))
+
+    def _add_excitement(self, engine, amount: int) -> int:
+        owner = self.owner
+        if not owner or not owner.alive or amount <= 0:
+            return 0
+        before = self.excitement
+        if before >= MAX_EXCITEMENT:
+            return 0
+        gain = min(amount, MAX_EXCITEMENT - before)
+        self._updating_excitement = True
+        try:
+            engine.apply_status(
+                owner,
+                ExcitementStatus(stacks=gain, bound_owner=owner),
+                stacks=gain,
+                source=owner,
+            )
+        finally:
+            self._updating_excitement = False
+        return max(0, self.excitement - before)
+
+    def _consume_excitement(self, engine, amount: int) -> None:
+        owner = self.owner
+        if not owner or amount <= 0:
+            return
+        self._updating_excitement = True
+        try:
+            engine.set_status_stacks(owner, "兴致", max(0, self.excitement - amount))
+        finally:
+            self._updating_excitement = False
 
     def domain_active(self) -> bool:
         return bool(
@@ -689,15 +911,19 @@ class SukunaCorePassive(Passive):
             and (sk.indiscriminate or sk.target_type in ("all_enemies", "all_others", "aoe"))
         )
 
-    def _record_adapt1(self, engine, skill: Skill) -> None:
+    def _record_adapt1(self, engine, skill: Skill, stacks: int = 1) -> None:
         owner = self.owner
         if not owner:
             return
+        stacks = max(1, floor_val(stacks))
         skey = skill.skill_id or skill.name
+        if skey not in self.adapt1_skill_names:
+            self.adapt1_skill_names[skey] = _plain_text(skill.name)
         prev_lvl = self.adapt1_skills.get(skey, 0)
-        new_lvl = prev_lvl + 1
+        new_lvl = prev_lvl + stacks
         self.adapt1_skills[skey] = new_lvl
-        engine.log(f"  [适应一] {skill.name}（适应1：{new_lvl}）")
+        gain_tag = f" (+{stacks})" if stacks > 1 else ""
+        engine.log(f"  [适应一] {_plain_text(skill.name)}{gain_tag}（适应1：{new_lvl}）")
 
         if prev_lvl < 15 <= new_lvl:
             self.adapted_skills_count += 1
@@ -711,6 +937,36 @@ class SukunaCorePassive(Passive):
                 engine.log(
                     f"  [十种影法术·魔虚罗 ] {owner.name} 已完全适应 3 个敌方技能，"
                     f"进入 15 回合处刑倒计时（倒计时结束将直接击杀敌方）"
+                )
+
+    def _record_adapt2(self, engine, st_name: str, stacks: int = 1) -> None:
+        owner = self.owner
+        if not owner:
+            return
+        stacks = max(1, floor_val(stacks))
+        lvl = self.adapt2_debuffs.get(st_name, 0) + stacks
+        self.adapt2_debuffs[st_name] = lvl
+        engine.log(f"  [适应二] {_plain_text(st_name)}（适应2：{lvl}）")
+        if lvl >= 15 and owner.alive and owner.get_status_stacks(st_name) > 0:
+            engine.set_status_stacks(owner, st_name, 0)
+            engine.log(
+                f"  [适应二·15层] {owner.name} 已完全适应 {_plain_text(st_name)}，将身上的该负面效果清零"
+            )
+
+    def _purge_adapted_debuffs(self, engine) -> None:
+        owner = self.owner
+        if (
+            not owner
+            or not owner.alive
+            or not self.technique_active()
+            or not self.mahoraga_enabled
+        ):
+            return
+        for st_name, lvl in self.adapt2_debuffs.items():
+            if lvl >= 15 and owner.get_status_stacks(st_name) > 0:
+                engine.set_status_stacks(owner, st_name, 0)
+                engine.log(
+                    f"  [适应二·15层] {owner.name} 已完全适应 {_plain_text(st_name)}，将身上的该负面效果清零"
                 )
 
     def _execute_mahoraga_verdict(self, engine) -> None:
@@ -760,15 +1016,45 @@ class SukunaCorePassive(Passive):
         engine.bgm.evaluate(reason="魔虚罗倒计时处决")
         engine.check_victory()
 
-    def _is_manual_actor(self, engine, actor: Character) -> bool:
+    def _is_manual_actor(
+        self, engine, actor: Character, action: Optional[Action] = None
+    ) -> bool:
+        if action is not None and "_is_manual" in action.extra:
+            return bool(action.extra["_is_manual"])
         if actor.ai_selector is not None:
             return False
         sel = engine.manual_selector
         if sel is None:
             return False
-        if getattr(sel, "__name__", "") == "p1_manual_p2_ai" and actor.team != "P1":
+        sel_name = getattr(sel, "__name__", "")
+        if sel_name in ("p1_manual_p2_ai", "p1_manual_others_ai", "<lambda>") and (
+            getattr(actor, "is_neutral", False) or actor.team != "P1"
+        ):
             return False
         return True
+
+    def _cancel_blocked_pursuits_in_queue(self, engine, silent: bool = False) -> int:
+        if not self.blocked_pursuit_targets_round:
+            return 0
+        cur_round = engine.round_num
+        removed = 0
+        for q_act in engine.action_queue:
+            if q_act.cancelled or q_act.is_unbreakable_attack:
+                continue
+            if self.blocked_pursuit_targets_round.get(id(q_act.actor)) == cur_round:
+                if (
+                    q_act.is_pursuit
+                    or q_act.extra.get("is_extra_action")
+                    or "_slot_idx" not in q_act.extra
+                ):
+                    q_act.cancelled = True
+                    removed += 1
+                    if not silent:
+                        engine.log(f"  [头抬太高了] 拦截了 {q_act.actor.name} 的额外行动")
+        return removed
+
+    def _on_sweep_blocked_pursuits(self, ctx: EventContext) -> None:
+        self._cancel_blocked_pursuits_in_queue(ctx.engine)
 
     def _kill_body_parts(self, engine) -> None:
         if not self.owner:
@@ -778,13 +1064,6 @@ class SukunaCorePassive(Passive):
                 part.hp = 0
                 part.alive = False
                 engine.log(f"  [躯体崩解] {self.owner.name} 阵亡，【{part.name}】随之消散")
-
-    def _add_excitement(self, amount: int) -> int:
-        if amount <= 0 or self.excitement >= MAX_EXCITEMENT:
-            return 0
-        before = self.excitement
-        self.excitement = min(MAX_EXCITEMENT, self.excitement + amount)
-        return self.excitement - before
 
     def _both_parts_alive(self) -> bool:
         return bool(
@@ -901,9 +1180,9 @@ class SukunaCorePassive(Passive):
             engine.apply_status(owner, "易损", 10, source=None)
             engine.apply_status(opp, "易损", 10, source=None)
             engine.log(
-                f"  [好不容易来了点兴致就和你玩玩吧] 双方获得 10 层易损"
-                f"{owner.name} 以【{fuga_skill.name}({fuga_skill.format_formula()})】"
-                f"与 {opp.name} 最大点数技能【{enemy_skill.name}({enemy_skill.format_formula()})】展开拼点"
+                f"  [好不容易来了点兴致就和你玩玩吧] 双方获得 10 层易损，"
+                f"{owner.name} 以【{_plain_text(fuga_skill.name)}({_plain_text(fuga_skill.format_formula())})】"
+                f"与 {opp.name} 最大点数技能【{_plain_text(enemy_skill.name)}({_plain_text(enemy_skill.format_formula())})】展开拼点"
             )
 
             fuga_act = Action(
@@ -1015,8 +1294,8 @@ class SukunaCorePassive(Passive):
         self._activate_aizo_bgm(engine, reason="领域对拼")
 
         engine.log(
-            f"  [领域对拼] {opp.name} 在【伏魔御厨子】内展开群攻【{orig_skill_name}】，"
-            f"{owner.name} 使用【「灶」】展开领域对拼！"
+            f"  [领域对拼] {opp.name} 在【伏魔御厨子】内展开群攻【{_plain_text(orig_skill_name)}】，"
+            f"{owner.name} 使用【灶】展开领域对拼！"
         )
         engine._resolve_clash(fuga_act, enemy_aoe_act)
 
@@ -1078,6 +1357,7 @@ class SukunaCorePassive(Passive):
                     f"  [反转术式] {owner.name} 处于术式熔断，抵消术式熔断但失去 {five_pct} HP (HP: {owner.hp}/{owner.max_hp})"
                 )
                 engine.bgm.evaluate(reason="宿傩反转术式抵消熔断")
+                self._purge_adapted_debuffs(engine)
                 self._try_activate_domain(engine)
                 return
 
@@ -1101,7 +1381,9 @@ class SukunaCorePassive(Passive):
             if enemies_high_bleed and isinstance(sk, SukunaSkill3):
                 sk = FugaSkill()
                 skills[i] = sk
-                engine.log(f"  [「灶」显现] 检测到敌方流血 ≥ 10，【{SukunaSkill3().name}】转化为【{sk.name}】")
+                engine.log(
+                    f"  [灶显现] 检测到敌方流血 ≥ 10，【{_plain_text(SukunaSkill3().name)}】转化为【{_plain_text(sk.name)}】"
+                )
             if isinstance(sk, FugaSkill):
                 if domain_on:
                     sk.is_aoe = True
@@ -1122,6 +1404,7 @@ class SukunaCorePassive(Passive):
         self.bind(engine, EventType.TURN_END, self._on_turn_end_pre, priority=5)
         self.bind(engine, EventType.TURN_END, self._on_turn_end_post, priority=15)
         self.bind(engine, EventType.TURN_END, self._on_turn_end_late, priority=95)
+        self.bind(engine, EventType.TURN_END, self._on_sweep_blocked_pursuits, priority=99)
 
         self.bind(engine, EventType.BEFORE_SELECT_ACTION, self._on_before_select, priority=-10)
         self.bind(engine, EventType.AFTER_SELECT_ACTION, self._on_after_select, priority=10)
@@ -1137,11 +1420,15 @@ class SukunaCorePassive(Passive):
         self.bind(engine, EventType.CLASH_START, self._on_clash_start_intercept, priority=999999)
         self.bind(engine, EventType.CLASH_ROLL, self._on_clash_roll, priority=10)
         self.bind(engine, EventType.CLASH_WIN, self._on_clash_win, priority=10)
+        self.bind(engine, EventType.CLASH_WIN, self._on_sweep_blocked_pursuits, priority=9000)
         self.bind(engine, EventType.CLASH_LOSE, self._on_clash_lose, priority=10)
+        self.bind(engine, EventType.CLASH_LOSE, self._on_sweep_blocked_pursuits, priority=9000)
         self.bind(engine, EventType.CLASH_CANCEL_99, self._on_clash_cancel_99, priority=10)
 
         self.bind(engine, EventType.UNBREAKABLE_ATTACK_START, self._on_unbreakable_start, priority=10)
         self.bind(engine, EventType.UNOPPOSED_ATTACK_START, self._on_unopposed_start, priority=-50)
+        self.bind(engine, EventType.ATTACK_END, self._on_sweep_blocked_pursuits, priority=9000)
+        self.bind(engine, EventType.AOE_END, self._on_sweep_blocked_pursuits, priority=9000)
 
         self.bind(engine, EventType.CALCULATE_DAMAGE, self._on_calc_damage, priority=30)
         self.bind(engine, EventType.CALCULATE_DAMAGE, self._on_calc_damage_wcs_capture, priority=9999)
@@ -1151,6 +1438,7 @@ class SukunaCorePassive(Passive):
         self.bind(engine, EventType.BEFORE_TAKE_DAMAGE, self._on_before_take_damage_sorry_passive, priority=900)
         self.bind(engine, EventType.BEFORE_TAKE_DAMAGE, self._on_before_take_damage_wcs_restore, priority=9999)
         self.bind(engine, EventType.AFTER_TAKE_DAMAGE, self._on_after_take_damage, priority=20)
+        self.bind(engine, EventType.AFTER_TAKE_DAMAGE, self._on_sweep_blocked_pursuits, priority=9000)
 
         self.bind(engine, EventType.STATUS_APPLY, self._on_status_apply, priority=20)
         self.bind(engine, EventType.CHARACTER_DEATH, self._on_character_death, priority=-40)
@@ -1160,12 +1448,15 @@ class SukunaCorePassive(Passive):
     # ------------------------------------------------------------------
     def _on_game_start(self, ctx: EventContext) -> None:
         if self.owner:
+            self._ensure_cursed_energy_initialized(ctx.engine)
             ctx.engine.log(f"  [诅咒之王] {self.owner.name} 开局获得 {self.cursed_energy} 层咒力")
 
     def _on_round_start(self, ctx: EventContext) -> None:
+        self._ensure_cursed_energy_initialized(ctx.engine)
         if self.burnout_active and self.owner and self.owner.alive:
             self.burnout_active = False
             ctx.engine.log(f"  [术式恢复] {self.owner.name} 的术式熔断结束，术式被动恢复生效")
+            self._purge_adapted_debuffs(ctx.engine)
             self._try_activate_domain(ctx.engine)
 
     def _on_round_end(self, ctx: EventContext) -> None:
@@ -1240,6 +1531,7 @@ class SukunaCorePassive(Passive):
         if not owner or not owner.alive:
             return
 
+        self._ensure_cursed_energy_initialized(engine)
         self._check_mahoraga_unlock(engine)
 
         living_parts = self._get_living_parts()
@@ -1247,7 +1539,7 @@ class SukunaCorePassive(Passive):
             p_str = " | ".join(f"{p.name}: {p.hp}/{p.max_hp} HP" for p in living_parts)
             engine.log(f"  [为咒术而生的肉体] 当前部位：{p_str}")
 
-        self.cursed_energy += 1
+        self._add_cursed_energy(engine, 1)
         engine.log(f"  [咒术师] {owner.name} 回合开始咒力 +1（当前: {self.cursed_energy}）")
 
         if self.domain_active():
@@ -1263,11 +1555,10 @@ class SukunaCorePassive(Passive):
             )
 
         if self.technique_active() and self.mahoraga_enabled:
+            self._purge_adapted_debuffs(engine)
             for st_name, st_obj in list(owner.statuses.items()):
                 if st_obj.is_debuff and st_obj.stacks > 0:
-                    lvl = self.adapt2_debuffs.get(st_name, 0) + 1
-                    self.adapt2_debuffs[st_name] = lvl
-                    engine.log(f"  [适应二] {st_name}（适应2：{lvl}）")
+                    self._record_adapt2(engine, st_name, stacks=1)
 
     def _on_turn_end_pre(self, ctx: EventContext) -> None:
         self._flush_pending_fuga_clashes(ctx.engine)
@@ -1311,14 +1602,15 @@ class SukunaCorePassive(Passive):
         self._bleed_snapshot.clear()
 
         if self.technique_active() and self.mahoraga_enabled:
+            self._purge_adapted_debuffs(engine)
             for st_name, lvl in self.adapt2_debuffs.items():
-                if lvl >= 10:
+                if 10 <= lvl < 15:
                     cur = owner.get_status_stacks(st_name)
                     if cur > 0:
                         halved = floor_div(cur, 2)
                         engine.set_status_stacks(owner, st_name, halved)
                         engine.log(
-                            f"  [适应二·10层] {owner.name} 身上的 {st_name} 回合结束再减半 -> {halved}"
+                            f"  [适应二·10层] {owner.name} 身上的 {_plain_text(st_name)} 回合结束再减半 -> {halved}"
                         )
 
     def _on_turn_end_late(self, ctx: EventContext) -> None:
@@ -1328,6 +1620,7 @@ class SukunaCorePassive(Passive):
             return
 
         self._enemy_active_skill_vs_sukuna.clear()
+        self._last_external_removed_excitement = 0
 
         # 定期清理已阵亡/过期目标的缓存键，避免长局字典膨胀
         if self.enemy_consecutive_losses or self.blocked_pursuit_targets_round:
@@ -1408,19 +1701,10 @@ class SukunaCorePassive(Passive):
         engine = ctx.engine
         char: Character = ctx.data["character"]
         owner = self.owner
-        if not owner:
+        if not owner or char is not owner:
             return
 
-        if char.team != owner.team:
-            blocked_round = self.blocked_pursuit_targets_round.get(id(char))
-            if blocked_round == engine.round_num and ctx.data["slot_idx"] > 0:
-                engine.log(f"  [头抬太高了] {char.name} 本轮额外行动被取消")
-                ctx.cancelled = True
-                return
-
-        if char is not owner:
-            return
-
+        self._ensure_cursed_energy_initialized(engine)
         self.sync_hand_skills(engine, owner)
 
         if self.rct_count > 0:
@@ -1448,7 +1732,7 @@ class SukunaCorePassive(Passive):
                 action.skill.unbreakable = True
             return
 
-        if self.domain_active() and action.actor.team != owner.team and action.skill is not None:
+        if self.domain_active() and engine.is_enemy(owner, action.actor) and action.skill is not None:
             tgt = action.actor
             loss = max(1, floor_mul(tgt.max_hp, 1, 100))
             engine.log(f"  [伏魔御厨子] {tgt.name} 在领域内行动，受到 {loss} 点切割伤害")
@@ -1466,7 +1750,7 @@ class SukunaCorePassive(Passive):
             self.true_form_triggered
             and living_parts
             and action.actor.alive
-            and action.actor.team != owner.team
+            and engine.is_enemy(owner, action.actor)
             and action.skill is not None
             and not action.cancelled
             and self._is_targeting_owner(owner, action)
@@ -1477,7 +1761,7 @@ class SukunaCorePassive(Passive):
                     f"  [为咒术而生的肉体] 仅剩【{chosen_part.name}】({chosen_part.hp}/{chosen_part.max_hp} HP)，"
                     f"本次攻击同步至【{chosen_part.name}】"
                 )
-            elif self._is_manual_actor(engine, action.actor):
+            elif self._is_manual_actor(engine, action.actor, action):
                 print(
                     f"  [为咒术而生的肉体] 已选定攻击 {owner.name}，请选择同步伤害的部位："
                 )
@@ -1499,12 +1783,26 @@ class SukunaCorePassive(Passive):
 
     def _on_aoe_start(self, ctx: EventContext) -> None:
         owner = self.owner
-        if not owner or not owner.alive or not self.domain_active():
+        if not owner or not owner.alive:
             return
 
         aoe_act: Action = ctx.data["action"]
         if (
-            aoe_act.actor.team == owner.team
+            not aoe_act.is_unbreakable_attack
+            and (aoe_act.is_pursuit or aoe_act.extra.get("is_extra_action"))
+            and self.blocked_pursuit_targets_round.get(id(aoe_act.actor)) == ctx.engine.round_num
+        ):
+            aoe_act.cancelled = True
+            aoe_act.extra["_sukuna_blocked_pursuit"] = True
+            ctx.cancelled = True
+            ctx.engine.log(f"  [头抬太高了] 拦截了 {aoe_act.actor.name} 的额外群攻行动")
+            return
+
+        if not self.domain_active():
+            return
+
+        if (
+            not ctx.engine.is_enemy(owner, aoe_act.actor)
             or not aoe_act.actor.alive
             or aoe_act.skill is None
             or not aoe_act.skill.is_aoe
@@ -1542,7 +1840,7 @@ class SukunaCorePassive(Passive):
         for e_act in actions:
             if (
                 e_act.cancelled
-                or e_act.actor.team == owner.team
+                or not ctx.engine.is_enemy(owner, e_act.actor)
                 or not e_act.actor.alive
                 or e_act.skill is None
                 or not e_act.skill.is_aoe
@@ -1573,14 +1871,20 @@ class SukunaCorePassive(Passive):
         actor: Character = ctx.data["actor"]
         skill: Skill = ctx.data["skill"]
         roll_state: Dict[str, Any] = ctx.data["roll_state"]
+        if roll_state["action"].extra.get("_sukuna_blocked_pursuit"):
+            roll_state["base_power"] = 0
+            roll_state["coins"] = []
+            return
+
         owner = self.owner
         if not owner or not owner.alive:
             return
 
         if actor is owner:
-            if self.excitement > 0:
-                base_exc = min(5, self.excitement)
-                coin_exc = self.excitement - 5
+            exc = self.excitement
+            if exc > 0:
+                base_exc = min(5, exc)
+                coin_exc = exc - 5
                 roll_state["base_power"] += base_exc
                 if coin_exc > 0:
                     for c in roll_state["coins"]:
@@ -1598,7 +1902,7 @@ class SukunaCorePassive(Passive):
                 for c in roll_state["coins"]:
                     c.unbreakable = True
 
-        elif actor.team != owner.team:
+        elif ctx.engine.is_enemy(owner, actor):
             action: Action = roll_state["action"]
             clash_opp = roll_state.get("clash_opponent")
             targeting_sukuna = self._is_targeting_owner(owner, action, clash_opp)
@@ -1615,12 +1919,12 @@ class SukunaCorePassive(Passive):
                     for c in roll_state["coins"]:
                         c.value = 0
                     ctx.engine.log(
-                        f"  [适应一·15层] {actor.name} 的【{skill.name}】数值已完全被归零"
+                        f"  [适应一·15层] {actor.name} 的【{_plain_text(skill.name)}】数值已完全被归零"
                     )
                 elif lvl >= 10:
                     roll_state["base_power"] -= 5
                     ctx.engine.log(
-                        f"  [适应一·10层] {actor.name} 的【{skill.name}】对宿傩威力 -3"
+                        f"  [适应一·10层] {actor.name} 的【{_plain_text(skill.name)}】对宿傩威力 -3"
                     )
 
     def _on_before_roll_detect_opp_buff(self, ctx: EventContext) -> None:
@@ -1644,6 +1948,10 @@ class SukunaCorePassive(Passive):
         actor: Character = ctx.data["actor"]
         skill: Skill = ctx.data["skill"]
         roll_state: Dict[str, Any] = ctx.data["roll_state"]
+        if roll_state["action"].extra.get("_sukuna_blocked_pursuit"):
+            roll_state["total"] = 0
+            return
+
         owner = self.owner
         if not owner or actor is owner:
             return
@@ -1662,7 +1970,7 @@ class SukunaCorePassive(Passive):
             return
         roll_state: Dict[str, Any] = ctx.data["roll_state"]
         act: Action = roll_state["action"]
-        if act.actor.team == owner.team:
+        if not ctx.engine.is_enemy(owner, act.actor):
             return
 
         pending_owners = act.extra.get("_sukuna_pending_duel_owners")
@@ -1884,7 +2192,8 @@ class SukunaCorePassive(Passive):
             if self.burnout_active:
                 self.burnout_active = False
                 engine.log(f"  [黑闪] {owner.name} 立即解除术式熔断")
-            self.cursed_energy += 15
+                self._purge_adapted_debuffs(engine)
+            self._add_cursed_energy(engine, 15)
 
             engine.log(
                 f"  [黑闪] {owner.name} 与 {opp_act.actor.name} 点数差 1！"
@@ -1894,7 +2203,7 @@ class SukunaCorePassive(Passive):
             self._try_activate_domain(engine)
 
         if s_roll < o_roll and self.cursed_energy >= 7:
-            self.cursed_energy -= 7
+            self._consume_cursed_energy(ctx.engine, 7)
             self.consumed_cursed_energy += 7
             s_roll = o_roll
             ctx.data["roll1" if is_p1 else "roll2"] = s_roll
@@ -1909,7 +2218,7 @@ class SukunaCorePassive(Passive):
         if s_roll == o_roll:
             req = 2 if not self.first_tie_or_lose_done else 1
             self.first_tie_or_lose_done = True
-            added = self._add_excitement(req)
+            added = self._add_excitement(ctx.engine, req)
             ctx.engine.log(
                 f"  [兴致] 拼点打平，{owner.name} 获得 {added} 层兴致（当前: {self.excitement}/{MAX_EXCITEMENT}）"
             )
@@ -1921,7 +2230,7 @@ class SukunaCorePassive(Passive):
         win_act: Action = ctx.data["winner_action"]
         lose_act: Action = ctx.data["loser_action"]
 
-        if win_act.actor.team != owner.team:
+        if ctx.engine.is_enemy(owner, win_act.actor):
             opp_id = id(win_act.actor)
             if self.enemy_consecutive_losses.get(opp_id, 0) > 0:
                 self.enemy_consecutive_losses[opp_id] = 0
@@ -1936,7 +2245,7 @@ class SukunaCorePassive(Passive):
         engine = ctx.engine
         opp = lose_act.actor
 
-        self.cursed_energy += 2
+        self._add_cursed_energy(engine, 2)
         engine.log(
             f"  [咒术师] {owner.name} 拼点胜利，获得 2 层咒力（当前: {self.cursed_energy}）"
         )
@@ -1944,7 +2253,7 @@ class SukunaCorePassive(Passive):
         has_power_buff = bool(lose_act.extra.get("had_power_increase"))
         diff = win_act.extra.get("last_clash_diff", 0)
         if has_power_buff and diff >= 3 and self.excitement > 0:
-            self.excitement -= 1
+            self._consume_excitement(engine, 1)
             engine.log(
                 f"  [兴致下降] 以 {diff} 点优势压制持有威力增益的 {opp.name}，"
                 f"{owner.name} 兴致 -1（当前: {self.excitement}/{MAX_EXCITEMENT}）"
@@ -1953,11 +2262,7 @@ class SukunaCorePassive(Passive):
         if engine.round_num >= self.head_too_high_ready_round:
             self.head_too_high_ready_round = engine.round_num + 2
             self.blocked_pursuit_targets_round[id(opp)] = engine.round_num
-            removed_any = False
-            for q_act in engine.action_queue:
-                if q_act.actor is opp and not q_act.is_unbreakable_attack:
-                    q_act.cancelled = True
-                    removed_any = True
+            removed_any = self._cancel_blocked_pursuits_in_queue(engine, silent=True) > 0
             engine.log(
                 f"  [头抬太高了] {owner.name} 拼点胜出，本轮禁止 {opp.name} 除碎币外的一切额外行动！"
                 + ("（已拦截队列中追击）" if removed_any else "")
@@ -2008,7 +2313,9 @@ class SukunaCorePassive(Passive):
         lose_act: Action = ctx.data["loser_action"]
         win_act: Action = ctx.data["winner_action"]
 
-        if lose_act.actor.team != owner.team and win_act.actor.team == owner.team:
+        if ctx.engine.is_enemy(owner, lose_act.actor) and ctx.engine.is_ally(
+            owner, win_act.actor, include_self=True
+        ):
             opp = lose_act.actor
             opp_id = id(opp)
             losses = self.enemy_consecutive_losses.get(opp_id, 0) + 1
@@ -2027,7 +2334,7 @@ class SukunaCorePassive(Passive):
 
         req = 2 if not self.first_tie_or_lose_done else 1
         self.first_tie_or_lose_done = True
-        added = self._add_excitement(req)
+        added = self._add_excitement(ctx.engine, req)
         ctx.engine.log(
             f"  [兴致] 拼点失利，{owner.name} 获得 {added} 层兴致（当前: {self.excitement}/{MAX_EXCITEMENT}）"
         )
@@ -2053,9 +2360,13 @@ class SukunaCorePassive(Passive):
     # ------------------------------------------------------------------
     def _on_unopposed_start(self, ctx: EventContext) -> None:
         action: Action = ctx.data["action"]
+        if action.is_unbreakable_attack:
+            return
         if self.blocked_pursuit_targets_round.get(id(action.actor)) == ctx.engine.round_num:
             if action.is_pursuit or action.extra.get("is_extra_action"):
                 action.cancelled = True
+                action.extra["_sukuna_blocked_pursuit"] = True
+                ctx.cancelled = True
                 ctx.engine.log(f"  [头抬太高了] 拦截了 {action.actor.name} 的额外行动")
 
     def _on_unbreakable_start(self, ctx: EventContext) -> None:
@@ -2063,7 +2374,7 @@ class SukunaCorePassive(Passive):
         if not owner or not owner.alive:
             return
         act: Action = ctx.data["action"]
-        if act.actor.team == owner.team or act.skill is None:
+        if not ctx.engine.is_enemy(owner, act.actor) or act.skill is None:
             return
 
         if act.skill.is_aoe:
@@ -2097,8 +2408,9 @@ class SukunaCorePassive(Passive):
             return
 
         if dmg_ctx.attacker is owner:
-            if self.cursed_energy > 0 and dmg_ctx.damage > 0:
-                dmg_ctx.mul_percent(100 + self.cursed_energy)
+            ce = self.cursed_energy
+            if ce > 0 and dmg_ctx.damage > 0:
+                dmg_ctx.mul_percent(100 + ce)
 
             if self.true_form_triggered:
                 dmg_ctx.mul_percent(80)
@@ -2124,7 +2436,7 @@ class SukunaCorePassive(Passive):
                             applied_150 = True
                             dmg_ctx.mul_percent(150)
                             ctx.engine.log(
-                                f"  [适应三·5层] {dmg_ctx.target.name} 持有 {st_name}，宿傩伤害 ×1.5！"
+                                f"  [适应三·5层] {dmg_ctx.target.name} 持有 {_plain_text(st_name)}，宿傩伤害 ×1.5！"
                             )
                         if applied_150 and dmg_ctx.ignore_protection_fragile:
                             break
@@ -2143,11 +2455,16 @@ class SukunaCorePassive(Passive):
 
     def _on_before_take_damage(self, ctx: EventContext) -> None:
         dmg_ctx: DamageContext = ctx.data["damage_context"]
+        action: Optional[Action] = ctx.data.get("action")
+        if action is not None and action.extra.get("_sukuna_blocked_pursuit"):
+            dmg_ctx.damage = 0
+            dmg_ctx.cancelled = True
+            return
+
         owner = self.owner
         if not owner or not owner.alive or dmg_ctx.target is not owner:
             return
 
-        action: Optional[Action] = ctx.data.get("action")
         if action is not None:
             blk = action.extra.get("_sukuna_blocked")
             if blk is owner or (isinstance(blk, tuple) and owner in blk):
@@ -2160,7 +2477,7 @@ class SukunaCorePassive(Passive):
             not ignore_reduction
             and dmg_ctx.skill is not None
             and dmg_ctx.attacker is not None
-            and dmg_ctx.attacker.team != owner.team
+            and ctx.engine.is_enemy(owner, dmg_ctx.attacker)
             and self.technique_active()
             and self.mahoraga_enabled
         ):
@@ -2169,7 +2486,7 @@ class SukunaCorePassive(Passive):
             if lvl >= 15:
                 dmg_ctx.damage = 0
                 dmg_ctx.cancelled = True
-                ctx.engine.log(f"  [适应一·15层] 完全免疫 {dmg_ctx.skill.name} 的伤害")
+                ctx.engine.log(f"  [适应一·15层] 完全免疫 {_plain_text(dmg_ctx.skill.name)} 的伤害")
                 return
             elif lvl >= 5:
                 dmg_ctx.mul_percent(70)
@@ -2228,7 +2545,7 @@ class SukunaCorePassive(Passive):
         dmg_ctx: DamageContext = ctx.data["damage_context"]
         if dmg_ctx.attacker is not owner or dmg_ctx.target is owner:
             return
-        if dmg_ctx.target.team == owner.team:
+        if not ctx.engine.is_enemy(owner, dmg_ctx.target):
             return
         if dmg_ctx.skill is None or dmg_ctx.source_type == "domain_dot" or dmg_ctx.source_type.startswith("dot_"):
             return
@@ -2274,7 +2591,7 @@ class SukunaCorePassive(Passive):
                 front=True,
             )
         else:
-            added = self._add_excitement(2)
+            added = self._add_excitement(engine, 2)
             engine.log(
                 f"  [抱歉抱歉，原本想把你切成三段的] {target.name} 以增益抵消了伤害！"
                 f"{owner.name} 兴致 +{added}（当前: {self.excitement}/{MAX_EXCITEMENT}），并立即追击【捌·连斩】！"
@@ -2331,70 +2648,74 @@ class SukunaCorePassive(Passive):
                     if st_obj.is_buff and st_obj.stacks > 0:
                         lvl = self.adapt3_buffs.get(st_name, 0) + 1
                         self.adapt3_buffs[st_name] = lvl
-                        engine.log(f"  [适应三] {st_name}（适应3：{lvl}）")
+                        engine.log(f"  [适应三] {_plain_text(st_name)}（适应3：{lvl}）")
                         if lvl >= 10:
                             halved = floor_div(st_obj.stacks, 2)
                             engine.set_status_stacks(tgt, st_name, halved)
-                            engine.log(f"  [适应三·10层] {tgt.name} 的 {st_name} 层数减半为 {halved}")
+                            engine.log(f"  [适应三·10层] {tgt.name} 的 {_plain_text(st_name)} 层数减半为 {halved}")
 
-        if dmg_ctx.target is owner and actual_loss > 0:
-            self._check_mahoraga_unlock(engine)
+        if dmg_ctx.target is owner:
+            if actual_loss > 0:
+                self._check_mahoraga_unlock(engine)
 
-            if (
-                self.true_form_triggered
-                and dmg_ctx.skill is not None
-                and dmg_ctx.attacker is not None
-                and dmg_ctx.attacker.team != owner.team
-            ):
-                living_parts = self._get_living_parts()
-                if living_parts:
-                    action: Optional[Action] = ctx.data.get("action")
-                    part = action.extra.get("chosen_part") if action else None
-                    if part is None or not part.alive:
-                        part = engine.rng.choice(living_parts)
+                if (
+                    self.true_form_triggered
+                    and dmg_ctx.skill is not None
+                    and dmg_ctx.attacker is not None
+                    and engine.is_enemy(owner, dmg_ctx.attacker)
+                ):
+                    living_parts = self._get_living_parts()
+                    if living_parts:
+                        action: Optional[Action] = ctx.data.get("action")
+                        part = action.extra.get("chosen_part") if action else None
+                        if part is None or not part.alive:
+                            part = engine.rng.choice(living_parts)
 
-                    part.hp = max(0, part.hp - actual_loss)
-                    engine.log(
-                        f"  [肉体同步] {owner.name} 受创，同步 {actual_loss} 点伤害至【{part.name}】 "
-                        f"(HP: {part.hp}/{part.max_hp})"
-                    )
-                    if part.hp <= 0 and part.alive:
-                        part.alive = False
-                        engine.log(f"  [为咒术而生的肉体] 【{part.name}】已被破坏！")
-                        if not self._get_living_parts():
-                            engine.log("  [为咒术而生的肉体] 「双嘴」与「四手」已全部破坏")
-                            if self.wcs_challenge_active:
-                                self._reset_wcs_challenge()
+                        part.hp = max(0, part.hp - actual_loss)
+                        engine.log(
+                            f"  [肉体同步] {owner.name} 受创，同步 {actual_loss} 点伤害至【{part.name}】 "
+                            f"(HP: {part.hp}/{part.max_hp})"
+                        )
+                        if part.hp <= 0 and part.alive:
+                            part.alive = False
+                            engine.log(f"  [为咒术而生的肉体] 【{part.name}】已被破坏！")
+                            if not self._get_living_parts():
+                                engine.log("  [为咒术而生的肉体] 【双嘴】与【四手】已全部破坏")
+                                if self.wcs_challenge_active:
+                                    self._reset_wcs_challenge()
 
-            if (
-                actual_loss >= 150
-                and self.technique_active()
-                and not self.mahoraga_permanently_disabled
-            ):
-                self.heavy_hit_count_150 += 1
-                if self.heavy_hit_count_150 == 1:
-                    self.chimera_heal_disabled = True
-                    engine.log(f"  [嵌合兽破坏] {owner.name} 单次承受 {actual_loss} 伤害，失去嵌合兽回血！")
-                elif self.heavy_hit_count_150 == 2:
-                    self.mahoraga_enabled = False
-                    self.mahoraga_permanently_disabled = True
-                    self.adapt1_skills.clear()
-                    self.adapt2_debuffs.clear()
-                    self.adapt3_buffs.clear()
-                    self.adapted_skills_count = 0
-                    if self.mahoraga_kill_countdown >= 0:
-                        self.mahoraga_kill_countdown = -1
-                        engine.log("  [魔虚罗破坏] 魔虚罗已被破坏，处刑倒计时中止")
-                    engine.log(f"  [魔虚罗破坏] {owner.name} 再次承受 ≥150 伤害，魔虚罗失效并清空所有适应！")
+                if (
+                    actual_loss >= 150
+                    and self.technique_active()
+                    and not self.mahoraga_permanently_disabled
+                ):
+                    self.heavy_hit_count_150 += 1
+                    if self.heavy_hit_count_150 == 1:
+                        self.chimera_heal_disabled = True
+                        engine.log(f"  [嵌合兽破坏] {owner.name} 单次承受 {actual_loss} 伤害，失去嵌合兽回血！")
+                    elif self.heavy_hit_count_150 == 2:
+                        self.mahoraga_enabled = False
+                        self.mahoraga_permanently_disabled = True
+                        self.adapt1_skills.clear()
+                        self.adapt1_skill_names.clear()
+                        self.adapt2_debuffs.clear()
+                        self.adapt3_buffs.clear()
+                        self.adapted_skills_count = 0
+                        if self.mahoraga_kill_countdown >= 0:
+                            self.mahoraga_kill_countdown = -1
+                            engine.log("  [魔虚罗破坏] 魔虚罗已被破坏，处刑倒计时中止")
+                        engine.log(f"  [魔虚罗破坏] {owner.name} 再次承受 ≥150 伤害，魔虚罗失效并清空所有适应！")
 
             if (
                 dmg_ctx.skill is not None
                 and dmg_ctx.attacker is not None
-                and dmg_ctx.attacker.team != owner.team
+                and engine.is_enemy(owner, dmg_ctx.attacker)
                 and self.technique_active()
                 and self.mahoraga_enabled
             ):
-                self._record_adapt1(engine, dmg_ctx.skill)
+                coin_count = len(getattr(dmg_ctx.skill, "coins", ()) or ())
+                adapt_gain = 1 + coin_count
+                self._record_adapt1(engine, dmg_ctx.skill, stacks=adapt_gain)
 
             if (
                 dmg_ctx.source_type.startswith("dot_")
@@ -2403,9 +2724,7 @@ class SukunaCorePassive(Passive):
             ):
                 st_name = _DOT_STATUS_MAP.get(dmg_ctx.source_type)
                 if st_name:
-                    lvl = self.adapt2_debuffs.get(st_name, 0) + 1
-                    self.adapt2_debuffs[st_name] = lvl
-                    engine.log(f"  [适应二] {st_name}（适应2：{lvl}）")
+                    self._record_adapt2(engine, st_name, stacks=1)
 
     def _on_status_apply(self, ctx: EventContext) -> None:
         owner = self.owner
@@ -2419,6 +2738,34 @@ class SukunaCorePassive(Passive):
         extra = ctx.data.get("extra")
         extra_cat = extra.get("category") if extra else None
 
+        # 【兴致】不可转移保护：仅允许宿傩自身对自己施加
+        if status_name == "兴致":
+            bound = (
+                status_obj.bound_owner
+                if isinstance(status_obj, ExcitementStatus)
+                else None
+            )
+            if (
+                (bound is not None and target is not bound)
+                or source is not target
+                or _get_sukuna_passive(target) is None
+                or (extra and extra.get("from_transfer"))
+            ):
+                ctx.cancelled = True
+                if source is owner or target is owner or bound is owner:
+                    ctx.engine.log(
+                        f"  [兴致] 【兴致】为宿傩专属正面效果，不可转移至 {target.name}！"
+                    )
+                    if self._last_external_removed_excitement > 0 and owner.alive:
+                        restore = min(
+                            MAX_EXCITEMENT - self.excitement,
+                            self._last_external_removed_excitement,
+                        )
+                        self._last_external_removed_excitement = 0
+                        if restore > 0:
+                            self._add_excitement(ctx.engine, restore)
+                return
+
         is_debuff = (
             (status_obj.is_debuff if status_obj is not None else False)
             or (STATUS_CATEGORIES.get(status_name) == "debuff")
@@ -2431,7 +2778,7 @@ class SukunaCorePassive(Passive):
                 if skey and self.adapt1_skills.get(skey, 0) >= 15:
                     ctx.cancelled = True
                     ctx.engine.log(
-                        f"  [适应一·15层] {source.name} 的技能所有数值已归零，无法施加 {status_name}"
+                        f"  [适应一·15层] {source.name} 的技能所有数值已归零，无法施加 {_plain_text(status_name)}"
                     )
                     return
 
@@ -2443,7 +2790,7 @@ class SukunaCorePassive(Passive):
             and self.adapt2_debuffs.get(status_name, 0) >= 15
         ):
             ctx.cancelled = True
-            ctx.engine.log(f"  [适应二·15层] {owner.name} 已完全免疫 {status_name} 的施加")
+            ctx.engine.log(f"  [适应二·15层] {owner.name} 已完全免疫 {_plain_text(status_name)} 的施加")
             return
 
         if (
@@ -2565,6 +2912,140 @@ class SukunaCorePassive(Passive):
         self._kill_body_parts(engine)
 
 
+# ==============================================================================
+# 魔虚罗适应进度查看被动（供被动界面直观展示适应一、适应二、适应三）
+# ==============================================================================
+
+class _BaseMahoragaInspectPassive(Passive):
+    """魔虚罗适应进度被动展示基类"""
+
+    __slots__ = ("core",)
+
+    def __init__(self, name: str, core: SukunaCorePassive):
+        super().__init__(name, "")
+        self.core = core
+
+    def is_active(self, engine, owner: Character) -> bool:
+        return bool(owner.alive and self.core.mahoraga_enabled and self.core.technique_active())
+
+    def _status_banner(self) -> Optional[str]:
+        if self.core.mahoraga_permanently_disabled:
+            return "状态：已被破坏（永久失效，所有适应记录已清空）"
+        if not self.core.mahoraga_enabled:
+            owner = self.core.owner
+            thresh = floor_mul(owner.max_hp, 90, 100) if owner else int(SUKUNA_MAX_HP * 0.9)
+            return f"状态：未开启（HP ≤ 90% 即 ≤ {thresh} 时开启）"
+        if not self.core.technique_active():
+            return "状态：术式熔断中（适应进度已保留，下轮恢复后重新生效）"
+        return None
+
+
+class MahoragaAdapt1Passive(_BaseMahoragaInspectPassive):
+    """被动界面查看：魔虚罗适应一（敌方技能）"""
+
+    def __init__(self, core: SukunaCorePassive):
+        super().__init__("魔虚罗 · 适应一（敌方技能）", core)
+
+    def get_description(self) -> str:
+        lines: List[str] = []
+        banner = self._status_banner()
+        if banner:
+            lines.append(banner)
+        else:
+            lines.append("状态：已开启（拼点开始 +1 层，受击 +1+敌方技能硬币数 层）")
+
+        verdict_info = f"完全适应技能：{self.core.adapted_skills_count}/3"
+        if self.core.mahoraga_kill_done:
+            verdict_info += " | 处刑已完成"
+        elif self.core.mahoraga_kill_countdown > 0:
+            verdict_info += f" | 处刑倒计时：剩余 {self.core.mahoraga_kill_countdown} 回合"
+        else:
+            verdict_info += " | 达 3 个后开启 15 回合处刑倒计时"
+        lines.append(verdict_info)
+
+        if not self.core.adapt1_skills:
+            lines.append("已适应技能：暂无")
+            return "\n".join(lines)
+
+        lines.append("已记录敌方技能进度：")
+        for skey, lvl in sorted(self.core.adapt1_skills.items(), key=lambda kv: (-kv[1], kv[0])):
+            sname = self.core.adapt1_skill_names.get(skey, _plain_text(skey))
+            if lvl >= 15:
+                stage = "完全适应：数值归零·完全免疫"
+            elif lvl >= 10:
+                stage = "5层减伤30% · 10层基础威力-5"
+            elif lvl >= 5:
+                stage = "5层减伤30%"
+            else:
+                stage = f"距下一阶段(5层)还差 {5 - lvl} 层"
+            lines.append(f"• {sname}  {_format_progress_bar(lvl, 15)}（{stage}）")
+        return "\n".join(lines)
+
+
+class MahoragaAdapt2Passive(_BaseMahoragaInspectPassive):
+    """被动界面查看：魔虚罗适应二（负面效果）"""
+
+    def __init__(self, core: SukunaCorePassive):
+        super().__init__("魔虚罗 · 适应二（负面效果）", core)
+
+    def get_description(self) -> str:
+        lines: List[str] = []
+        banner = self._status_banner()
+        if banner:
+            lines.append(banner)
+        else:
+            lines.append("状态：已开启（持有负面回合开始 +1 层，受到负面伤害 +1 层）")
+
+        if not self.core.adapt2_debuffs:
+            lines.append("已适应负面效果：暂无")
+            return "\n".join(lines)
+
+        lines.append("已记录负面效果进度：")
+        for st_name, lvl in sorted(self.core.adapt2_debuffs.items(), key=lambda kv: (-kv[1], kv[0])):
+            if lvl >= 15:
+                stage = "完全适应：免疫施加与伤害·已清零自身层数·攻击反施"
+            elif lvl >= 10:
+                stage = "5层伤害减半 · 10层回合结束再减半"
+            elif lvl >= 5:
+                stage = "5层伤害减半"
+            else:
+                stage = f"距下一阶段(5层)还差 {5 - lvl} 层"
+            lines.append(f"• {_plain_text(st_name)}  {_format_progress_bar(lvl, 15)}（{stage}）")
+        return "\n".join(lines)
+
+
+class MahoragaAdapt3Passive(_BaseMahoragaInspectPassive):
+    """被动界面查看：魔虚罗适应三（敌方增益）"""
+
+    def __init__(self, core: SukunaCorePassive):
+        super().__init__("魔虚罗 · 适应三（敌方增益）", core)
+
+    def get_description(self) -> str:
+        lines: List[str] = []
+        banner = self._status_banner()
+        if banner:
+            lines.append(banner)
+        else:
+            lines.append("状态：已开启（命中持有正面效果的敌方时 +1 层）")
+
+        if not self.core.adapt3_buffs:
+            lines.append("已适应敌方增益：暂无")
+            return "\n".join(lines)
+
+        lines.append("已记录敌方增益进度：")
+        for st_name, lvl in sorted(self.core.adapt3_buffs.items(), key=lambda kv: (-kv[1], kv[0])):
+            if lvl >= 15:
+                stage = "完全适应：伤害与负面×1.5 · 命中减半 · 无视守护易损"
+            elif lvl >= 10:
+                stage = "5层伤害与负面×1.5 · 10层命中使其减半"
+            elif lvl >= 5:
+                stage = "5层伤害与负面×1.5"
+            else:
+                stage = f"距下一阶段(5层)还差 {5 - lvl} 层"
+            lines.append(f"• {_plain_text(st_name)}  {_format_progress_bar(lvl, 15)}（{stage}）")
+        return "\n".join(lines)
+
+
 def create_character(team: str = "P1", **kwargs: Any) -> Character:
     bgm = BGMTrack(
         track_id=f"sukuna_{team}_aizo",
@@ -2575,12 +3056,18 @@ def create_character(team: str = "P1", **kwargs: Any) -> Character:
         stop_on_owner_death=True,
         extra_data={"aizo_theme": True},
     )
+    core_passive = SukunaCorePassive()
     char = Character(
         char_id=f"sukuna_{team}",
         name="两面宿傩",
         team=team,
         max_hp=SUKUNA_MAX_HP,
-        passives=[SukunaCorePassive()],
+        passives=[
+            core_passive,
+            MahoragaAdapt1Passive(core_passive),
+            MahoragaAdapt2Passive(core_passive),
+            MahoragaAdapt3Passive(core_passive),
+        ],
         bgm_tracks=[bgm],
         custom_state={
             "aizo_active": False,
