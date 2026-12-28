@@ -22,4 +22,4 @@ attack.png（攻击）
 dmg.png（受击）
 retire.png（阵亡）
 改了GUI和sprites.py 12月25日 12月27日+1（把雷横也改了）
- 新加 stage_director.py （运镜，动作），battle_runtime.py（gui的战斗引擎）改了gui
+ 新加 stage_director.py （运镜，动作），battle_runtime.py（gui的战斗引擎）改了gui 新文件skill_card_renderer
